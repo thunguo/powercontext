@@ -100,7 +100,9 @@ def _validate_json_schema_object(value: object, path: str) -> None:
     if not isinstance(value, dict):
         raise McpCatalogSchemaError.invalid_field(path, "a JSON object")
     schema = cast("dict[str, Any]", value)
-    if "type" in schema and schema["type"] != "object":
+    if "type" not in schema:
+        raise McpCatalogSchemaError.missing_field(f"{path}.type", "the string 'object'")
+    if not isinstance(schema["type"], str) or schema["type"] != "object":
         raise McpCatalogSchemaError.invalid_field(f"{path}.type", "the string 'object'")
 
 

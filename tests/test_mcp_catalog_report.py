@@ -278,7 +278,7 @@ def test_valid_complete_export_with_all_mcp_tool_fields_and_null_optionals() -> 
                     "name": "minimal_nullable_tool",
                     "title": None,
                     "description": None,
-                    "inputSchema": {},
+                    "inputSchema": {"type": "object"},
                     "outputSchema": None,
                     "annotations": {
                         "title": None,
@@ -388,7 +388,39 @@ def test_schema_rule_tables_align_with_installed_mcp_sdk_models() -> None:
             "Invalid field 'result.tools[0].inputSchema': expected a JSON object.",
         ),
         (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"type":"array"}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{}}]}}',
+            "Missing required field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"properties":{"q":{"type":"string"}}}}]}}',
+            "Missing required field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
             '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_type", "inputSchema": {"type": "string"}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"type":null}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"type":123}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"type":true}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"type":["object"]}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"type":""}}]}}',
             "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
         ),
         (
@@ -410,6 +442,14 @@ def test_schema_rule_tables_align_with_installed_mcp_sdk_models() -> None:
         (
             '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_out", "inputSchema": {"type": "object"}, "outputSchema": ["SECRET_OUT"]}]}}',
             "Invalid field 'result.tools[0].outputSchema': expected a JSON object.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_out_missing_type", "inputSchema": {"type": "object"}, "outputSchema": {}}]}}',
+            "Missing required field 'result.tools[0].outputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_out_null_type", "inputSchema": {"type": "object"}, "outputSchema": {"type": null}}]}}',
+            "Invalid field 'result.tools[0].outputSchema.type': expected the string 'object'.",
         ),
         (
             '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_out_type", "inputSchema": {"type": "object"}, "outputSchema": {"type": "array"}}]}}',
@@ -659,6 +699,45 @@ def test_cli_error_exit_codes_for_missing_file_null_input_schema_and_conflicting
     result = runner.invoke(create_cli([]), ["mcp-catalog-report", str(valid_file), "--format", "text", "--json"])
     assert result.exit_code == 2
     assert "Cannot combine --format text with --json" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("raw_payload", "expected_error"),
+    [
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{"type":"array"}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"result":{"tools":[{"name":"lookup","inputSchema":{}}]}}',
+            "Missing required field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_cli_rejects_non_object_or_missing_input_schema_type_in_both_formats(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    raw_payload: str,
+    expected_error: str,
+    output_format: str,
+) -> None:
+    export_file = tmp_path / "invalid-input-schema-type.json"
+    export_file.write_text(raw_payload, encoding="utf-8")
+
+    assert main([str(export_file), "--format", output_format]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert expected_error in captured.err
+
+    runner = CliRunner()
+    cli_result = runner.invoke(
+        create_cli([]),
+        ["mcp-catalog-report", str(export_file), "--format", output_format],
+    )
+    assert cli_result.exit_code == 2
+    assert cli_result.stdout == ""
+    assert expected_error in cli_result.stderr
 
 
 @pytest.mark.parametrize("output_mode", ["text", "json"])
