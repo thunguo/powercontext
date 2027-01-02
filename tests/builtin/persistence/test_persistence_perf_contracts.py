@@ -71,6 +71,8 @@ from powercontext.builtin.persistence.sqlite.topic_memory_index import (
 )
 from powercontext.builtin.persistence.tables import BUILTIN_TABLES, SOURCES_TABLE
 from powercontext.builtin.persistence.tags import RelationalTagService
+from powercontext.builtin.plugins.families import register_plugin_family, unregister_plugin_family
+from powercontext.builtin.plugins.writer import PluginArtifactWriter
 from powercontext.builtin.records import ArtifactWrite
 from powercontext.builtin.runtime.relational import RelationalContexts
 from powercontext.builtin.sources.content import CONTENT_SOURCE_ADAPTER, ContentSource
@@ -500,6 +502,59 @@ def test_tag_query_and_list_scopes_stay_within_constant_sql_budget() -> None:
             assert all_scopes["scope-list-00"].artifact_count == 1
             assert all_scopes["scope-list-01"].source_count == 1
             assert all_scopes["scope-list-01"].artifact_count == 0
+
+    asyncio.run(scenario())
+
+
+def test_tag_query_batches_plugin_family_artifacts_within_constant_sql_budget() -> None:
+    plugin_family = "perf-plugin-notes"
+
+    async def scenario() -> None:
+        register_plugin_family(plugin_family)
+        try:
+            async with SQLiteProfile.open(SQLiteConfig(), tables=BUILTIN_TABLES) as prof:
+                contexts = RelationalContexts(
+                    database=prof.database,
+                    atomic_memory_index=SQLiteAtomicMemoryIndex(),
+                    cursor_secret=b"perf-plugin-tag-secret-32-bytes-ok",
+                )
+                tags = RelationalTagService(
+                    prof.database,
+                    contexts.repositories.artifacts,
+                    cursor_secret=b"perf-plugin-tag-cursor-secret-32-b",
+                )
+                writer = PluginArtifactWriter(
+                    database=prof.database,
+                    scope_id="scope-plugin-tags",
+                    family=plugin_family,
+                    sources=contexts.repositories.sources,
+                )
+                async with writer.transaction() as tx:
+                    for i in range(25):
+                        await tx.put(f"note-{i:02d}", content={"index": i})
+
+                for i in range(25):
+                    target = ArtifactTagTarget(family=plugin_family, artifact_id=f"note-{i:02d}")
+                    empty = await tags.get("scope-plugin-tags", target)
+                    await tags.replace(
+                        "scope-plugin-tags",
+                        target,
+                        ("alpha", "beta") if i % 2 == 0 else ("alpha",),
+                        expected_etag=empty.etag,
+                    )
+
+                with _SQLCounter(prof.database.engine.sync_engine) as counter:
+                    page = await tags.query(
+                        "scope-plugin-tags",
+                        TagQuery(tags=("alpha",), families=(plugin_family,), limit=25),
+                    )
+                assert len(page.items) == 25
+                assert page.next_cursor is None
+                assert all(item.reference.family == plugin_family for item in page.items)
+                assert all(item.reference.revision == 1 for item in page.items)
+                assert counter.count <= 6
+        finally:
+            unregister_plugin_family(plugin_family)
 
     asyncio.run(scenario())
 

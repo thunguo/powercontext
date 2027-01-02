@@ -136,16 +136,18 @@ class TopicMemoryProjection(BaseModel):
     topic_embedding: EmbeddingVector | None = None
     chunk_embeddings: tuple[EmbeddingVector, ...] = ()
     embedding_profile: EmbeddingProfile | None = None
-    _chunk_searchable_texts: tuple[str, ...] | None = PrivateAttr(default=None)
+    _chunk_searchable_texts_cache: tuple[tuple[str, ...], tuple[str, ...]] | None = PrivateAttr(default=None)
 
     def chunk_searchable_texts(self) -> tuple[str, ...]:
-        """Return Analyzer v1 searchable text for each chunk, cached per projection instance."""
+        """Return Analyzer v1 searchable text for each chunk, cached for the current chunk texts."""
 
-        cached = self._chunk_searchable_texts
-        if cached is None:
-            cached = tuple(analyze_text(chunk.text) for chunk in self.chunks)
-            self._chunk_searchable_texts = cached
-        return cached
+        chunk_texts = tuple(chunk.text for chunk in self.chunks)
+        cached = self._chunk_searchable_texts_cache
+        if cached is not None and cached[0] == chunk_texts:
+            return cached[1]
+        analyzed = tuple(analyze_text(text) for text in chunk_texts)
+        self._chunk_searchable_texts_cache = (chunk_texts, analyzed)
+        return analyzed
 
     @model_validator(mode="after")
     def validate_projection(self):

@@ -272,6 +272,7 @@ class RelationalTagService:
             rows = (await connection.execute(statement)).all()
             page_rows = rows[: query.limit]
             artifacts: dict[tuple[str, str], Artifact[Any]] = {}
+            repos_by_family: dict[str, Any] = {}
             refs_by_repo: dict[Any, list[ArtifactRef]] = {}
             seen_heads: set[tuple[str, str]] = set()
             targets: list[ArtifactTagTarget] = []
@@ -281,7 +282,10 @@ class RelationalTagService:
                 head_key = (family, artifact_id)
                 if head_key not in seen_heads:
                     seen_heads.add(head_key)
-                    repo = self._repository(family)
+                    repo = repos_by_family.get(family)
+                    if repo is None:
+                        repo = self._repository(family)
+                        repos_by_family[family] = repo
                     refs_by_repo.setdefault(repo, []).append(
                         ArtifactRef(family=family, artifact_id=artifact_id, revision=int(row[4]))
                     )
