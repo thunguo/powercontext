@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -29,17 +30,25 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
-from powercontext.builtin.runtime.config import RuntimeConfig
-from powercontext.server.dashboard.api import DashboardAPI
+from powercontext.builtin.runtime.config import (
+    GenerationOperationBudgetConfig,
+    InferenceConfig,
+    RuntimeConfig,
+)
+from powercontext.server.dashboard import api as dashboard_api_module
+from powercontext.server.dashboard import context_preview as context_preview_module
+from powercontext.server.dashboard.api import DEFAULT_REQUEST_TIMEOUT_SECONDS, DashboardAPI
 from powercontext.server.dashboard.context_preview import (
     DEFAULT_BUDGET_BYTES,
     FAMILY_SPECS,
     MAX_BUDGET_BYTES,
     MIN_BUDGET_BYTES,
+    configured_prepare_timeout_seconds,
     effective_family_limits,
     fit_section_limits,
     parse_preview_request,
@@ -122,10 +131,10 @@ def test_opening_preview_page_renders_notice_and_never_calls_prepare(
     original_send = DashboardAPI.send
     prepare_calls: list[dict[str, Any] | None] = []
 
-    async def guard_send(self, method: str, path: str, payload=None, headers=None):
+    async def guard_send(self, method: str, path: str, payload=None, headers=None, **kwargs):
         if path == "/v1/context/prepare":
             prepare_calls.append(payload)
-        return await original_send(self, method, path, payload, headers=headers)
+        return await original_send(self, method, path, payload, headers=headers, **kwargs)
 
     monkeypatch.setattr(DashboardAPI, "send", guard_send)
 
@@ -189,11 +198,11 @@ def test_invalid_preview_inputs_return_inline_validation_without_calling_prepare
     prepare_calls = 0
     original_send = DashboardAPI.send
 
-    async def spy_send(self, method: str, path: str, payload=None, headers=None):
+    async def spy_send(self, method: str, path: str, payload=None, headers=None, **kwargs):
         nonlocal prepare_calls
         if path == "/v1/context/prepare":
             prepare_calls += 1
-        return await original_send(self, method, path, payload, headers=headers)
+        return await original_send(self, method, path, payload, headers=headers, **kwargs)
 
     monkeypatch.setattr(DashboardAPI, "send", spy_send)
 
@@ -251,7 +260,7 @@ def test_family_mapping_receipt_and_utf8_byte_count_are_exact(
         ],
     )
 
-    async def fake_send(self, method: str, path: str, payload=None, headers=None):
+    async def fake_send(self, method: str, path: str, payload=None, headers=None, **kwargs):
         assert method == "POST"
         assert path == "/v1/context/prepare"
         assert isinstance(payload, dict)
@@ -325,7 +334,7 @@ def test_response_without_valid_receipt_still_returns_exact_text_without_omissio
     exact_content = "Exact returned text without receipt.\nLine 2."
     exact_bytes = len(exact_content.encode("utf-8"))
 
-    async def fake_send(self, method: str, path: str, payload=None, headers=None):
+    async def fake_send(self, method: str, path: str, payload=None, headers=None, **kwargs):
         body: dict[str, Any] = {
             "schema": "powercontext.prepared-context.v1",
             "status": "ready",
@@ -370,7 +379,7 @@ def test_access_denied_and_service_failures_are_distinct_from_empty_responses(
 ) -> None:
     scope = create_scope(dashboard, "Preview error distinction")["scope_id"]
 
-    async def fake_send(self, method: str, path: str, payload=None, headers=None):
+    async def fake_send(self, method: str, path: str, payload=None, headers=None, **kwargs):
         return httpx.Response(
             status_code,
             json={"error": {"code": error_code, "message": "failed"}},
@@ -399,7 +408,7 @@ def test_access_denied_and_service_failures_are_distinct_from_empty_responses(
 def test_transport_timeout_returns_service_error(dashboard: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     scope = create_scope(dashboard, "Preview timeout")["scope_id"]
 
-    async def timeout_send(self, method: str, path: str, payload=None, headers=None):
+    async def timeout_send(self, method: str, path: str, payload=None, headers=None, **kwargs):
         raise ReadError(503, "service_unavailable", "req-timeout")
 
     monkeypatch.setattr(DashboardAPI, "send", timeout_send)
@@ -482,7 +491,7 @@ def test_empty_response_causes_are_classified_only_from_supported_evidence(
     else:
         receipt = None
 
-    async def fake_send(self, method: str, path: str, payload=None, headers=None):
+    async def fake_send(self, method: str, path: str, payload=None, headers=None, **kwargs):
         body: dict[str, Any] = {
             "schema": "powercontext.prepared-context.v1",
             "status": "empty",
@@ -1487,3 +1496,606 @@ for (const fn of (docListeners.get('DOMContentLoaded') || [])) fn();
         check=False,
     )
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+
+def test_scope_picker_401_invalidates_delayed_preview_and_blocks_copy(dashboard: TestClient) -> None:
+    """Reproduce the delayed preview + Scope picker 401 session-expiry ordering."""
+    node = _find_node()
+    if node is None:
+        pytest.skip("node is not available")
+    scope = create_scope(dashboard, "Session expiry race")["scope_id"]
+    page = dashboard.get("/dashboard/context-preview", params={"scope": scope, "lang": "en"})
+    assert page.status_code == 200
+    picker_match = re.search(
+        r'<div class="scope-picker"[^>]*>.*?<script>(.*?)</script>\s*</div>',
+        page.text,
+        re.DOTALL,
+    )
+    assert picker_match is not None
+    picker_script = picker_match.group(1)
+    script_path = DASHBOARD_ROOT / "static" / "context-preview.js"
+
+    harness = r"""
+const fs = require('fs');
+const assert = require('assert');
+
+class FakeClassList {
+  constructor() { this.set = new Set(); }
+  add(...names) { names.forEach(n => this.set.add(n)); }
+  remove(...names) { names.forEach(n => this.set.delete(n)); }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this.set.has(name)) { this.set.delete(name); return false; }
+      this.set.add(name); return true;
+    }
+    if (force) this.set.add(name); else this.set.delete(name);
+    return Boolean(force);
+  }
+  contains(name) { return this.set.has(name); }
+}
+
+class FakeElement {
+  constructor(tag = 'div', attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = { ...attrs };
+    this.dataset = {};
+    this.children = [];
+    this.listeners = new Map();
+    this.classList = new FakeClassList();
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.value = '';
+    this.textContent = '';
+    this.isConnected = true;
+    this.style = {};
+    this.id = attrs.id || '';
+    this.name = attrs.name || '';
+    this.className = '';
+    this.href = '';
+    this.colSpan = 1;
+    this._closest = {};
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  removeAttribute(k) { delete this.attrs[k]; }
+  appendChild(child) { this.children.push(child); return child; }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+  on(type, fn) { this.addEventListener(type, fn); }
+  dispatch(type, event = {}) {
+    const list = this.listeners.get(type) || [];
+    for (const fn of list) fn(event);
+  }
+  closest(sel) { return this._closest[sel] || null; }
+  contains(other) { return this === other || this.children.some(c => c.contains && c.contains(other)); }
+  remove() {}
+  select() {}
+}
+
+const docListeners = new Map();
+const dispatchedEvents = [];
+const scopeId = process.argv[3];
+
+const config = {
+  scope: scopeId,
+  minBudget: 512,
+  maxBudget: 32768,
+  defaultBudget: 8000,
+  defaultFamilies: ['memory'],
+  familySpecs: [{ family: 'memory', limit: 3 }],
+  maxQueryChars: 8192,
+  maxEntries: 8,
+  labels: {
+    submit: 'Preview context',
+    running: 'Preparing context...',
+    ready: 'Context prepared',
+    empty: 'No context selected',
+    unknownValue: '—',
+    requestId: 'Request ID',
+    receiptAvailable: 'Available',
+    receiptMissing: 'Not returned',
+    receiptInvalid: 'Invalid',
+    noReceiptNotice: 'No receipt returned.',
+    invalidReceiptNotice: 'Invalid receipt.',
+    copied: 'Copied exact text',
+    copyFailed: 'Copy failed',
+    truncated: 'Truncated',
+    full: 'Complete',
+    noSelected: 'No references selected.',
+    noOmissions: 'No omitted candidates.',
+    emptyBudget: 'Budget omission: {reasons}.',
+    emptyNoMatches: 'No matches found.',
+    emptyUnknown: 'No context was returned.',
+    validationQueryBlank: 'Blank query',
+    validationQueryTooLong: 'Too long',
+    validationFamiliesEmpty: 'Select family',
+    validationFamiliesLimit: 'At most {count} families allowed.',
+    validationFamiliesLimitOne: 'At most 1 family allowed.',
+    validationBudgetRange: 'Out of range',
+    validationBudgetInvalid: 'Invalid integer',
+    errorUnauthorizedTitle: 'Sign-in required',
+    errorUnauthorizedBody: 'Please sign in.',
+    errorForbiddenTitle: 'Access denied',
+    errorForbiddenBody: 'Denied.',
+    errorNotFoundTitle: 'Not found',
+    errorNotFoundBody: 'Missing.',
+    errorInvalidTitle: 'Invalid',
+    errorInvalidBody: 'Bad params.',
+    errorServiceTitle: 'Service failure',
+    errorServiceBody: 'Failed.',
+    families: { memory: 'Atomic Memory', 'atomic-memory': 'Atomic Memory' },
+    omissions: { no_fitting_truncation: 'No fitting truncation', not_retrieved: 'Not retrieved' },
+  },
+};
+
+const root = new FakeElement('section');
+root.dataset.scope = scopeId;
+root.dataset.runUrl = '/dashboard/context-preview/run?lang=en';
+
+const configEl = new FakeElement('script');
+configEl.textContent = JSON.stringify(config);
+const form = new FakeElement('form');
+const queryInput = new FakeElement('textarea', { id: 'preview-query' });
+const budgetInput = new FakeElement('input', { id: 'preview-budget' });
+budgetInput.value = '4096';
+const familiesFieldset = new FakeElement('fieldset', { id: 'preview-families' });
+const famMemory = new FakeElement('input', { name: 'families' });
+famMemory.value = 'memory';
+famMemory.checked = true;
+const limMemory = new FakeElement('span');
+const submitBtn = new FakeElement('button');
+const spinner = new FakeElement('span'); spinner.hidden = true;
+const submitLabel = new FakeElement('span');
+const statusText = new FakeElement('span');
+const errQuery = new FakeElement('div'); errQuery.hidden = true;
+const errFamilies = new FakeElement('div'); errFamilies.hidden = true;
+const errBudget = new FakeElement('div'); errBudget.hidden = true;
+const results = new FakeElement('section'); results.hidden = true;
+const staleBanner = new FakeElement('div'); staleBanner.hidden = true;
+const errorBox = new FakeElement('div'); errorBox.hidden = true;
+const errorTitle = new FakeElement('h2');
+const errorBody = new FakeElement('p');
+const errorAction = new FakeElement('div'); errorAction.hidden = true;
+const errorRequestId = new FakeElement('p'); errorRequestId.hidden = true;
+const summaryCard = new FakeElement('section'); summaryCard.hidden = true;
+const resultStatusEl = new FakeElement('dd');
+const bytesSummaryEl = new FakeElement('dd');
+const selectedCountEl = new FakeElement('dd');
+const receiptStatusEl = new FakeElement('dd');
+const emptyExplanation = new FakeElement('div'); emptyExplanation.hidden = true;
+const textCard = new FakeElement('section'); textCard.hidden = true;
+const contentPre = new FakeElement('pre');
+const copyBtn = new FakeElement('button'); copyBtn.disabled = true;
+const copyStatus = new FakeElement('span');
+const receiptNotice = new FakeElement('div'); receiptNotice.hidden = true;
+const selectedCard = new FakeElement('section'); selectedCard.hidden = true;
+const selectedBody = new FakeElement('tbody');
+const omittedCard = new FakeElement('section'); omittedCard.hidden = true;
+const omittedBody = new FakeElement('tbody');
+const boundaryEl = new FakeElement('p'); boundaryEl.hidden = true;
+
+const selectors = {
+  '[data-preview-config]': configEl,
+  '[data-preview-form]': form,
+  '#preview-query': queryInput,
+  '#preview-budget': budgetInput,
+  '#preview-families': familiesFieldset,
+  '[data-preview-submit]': submitBtn,
+  '[data-preview-spinner]': spinner,
+  '[data-preview-submit-label]': submitLabel,
+  '[data-preview-status-text]': statusText,
+  '[data-error-for="query"]': errQuery,
+  '[data-error-for="families"]': errFamilies,
+  '[data-error-for="max_bytes"]': errBudget,
+  '[data-family-limit="memory"]': limMemory,
+  '[data-preview-results]': results,
+  '[data-preview-stale]': staleBanner,
+  '[data-preview-error]': errorBox,
+  '[data-preview-error-title]': errorTitle,
+  '[data-preview-error-body]': errorBody,
+  '[data-preview-error-action]': errorAction,
+  '[data-preview-error-request-id]': errorRequestId,
+  '[data-preview-summary]': summaryCard,
+  '[data-preview-result-status]': resultStatusEl,
+  '[data-preview-bytes-summary]': bytesSummaryEl,
+  '[data-preview-selected-count]': selectedCountEl,
+  '[data-preview-receipt-status]': receiptStatusEl,
+  '[data-preview-empty-explanation]': emptyExplanation,
+  '[data-preview-text-card]': textCard,
+  '[data-preview-content]': contentPre,
+  '[data-preview-copy]': copyBtn,
+  '[data-preview-copy-status]': copyStatus,
+  '[data-preview-receipt-notice]': receiptNotice,
+  '[data-preview-selected-card]': selectedCard,
+  '[data-preview-selected-body]': selectedBody,
+  '[data-preview-omitted-card]': omittedCard,
+  '[data-preview-omitted-body]': omittedBody,
+  '[data-preview-boundary]': boundaryEl,
+};
+root.querySelector = sel => selectors[sel] || null;
+root.querySelectorAll = sel => (sel === 'input[name="families"]' ? [famMemory] : []);
+
+// Scope picker DOM + Surreal + TomSelect shims to execute the real scope-options.html script.
+const workspace = new FakeElement('div', { id: 'workspace' });
+const scopeForm = new FakeElement('form');
+const scopeError = new FakeElement('p'); scopeError.hidden = true;
+scopeForm.querySelector = sel => (sel === '[data-scope-error]' ? scopeError : null);
+const pickerComponent = new FakeElement('div');
+const scopeSelect = new FakeElement('select', { id: 'scope' });
+const scopeSwitchError = new FakeElement('p'); scopeSwitchError.hidden = true;
+pickerComponent.querySelector = sel => (sel === '[data-scope-switch-error]' ? scopeSwitchError : null);
+pickerComponent._closest = { form: scopeForm, '#workspace': workspace };
+workspace.appendChild(pickerComponent);
+workspace.appendChild(root);
+
+let pickerInstance = null;
+global.TomSelect = class FakeTomSelect {
+  constructor(select, opts) {
+    this.select = select;
+    this.opts = opts;
+    this.options = {};
+    this.nextUrls = new Map();
+    pickerInstance = this;
+  }
+  getUrl(query) { return this.nextUrls.has(query) ? this.nextUrls.get(query) : this.opts.firstUrl(query); }
+  setNextUrl(query, url) { this.nextUrls.set(query, url); }
+  addOption(opt) { this.options[opt.scope_id] = opt; }
+  updateOption(id, opt) { this.options[id] = opt; }
+  getValue() { return scopeId; }
+  setValue() {}
+  blur() {}
+  destroy() {}
+  triggerSearch(query) {
+    return new Promise(resolve => {
+      this.opts.load.call(this, query, resolve);
+    });
+  }
+};
+global.me = sel => {
+  if (!sel) {
+    return { run(fn) { fn(pickerComponent); } };
+  }
+  if (sel === 'select') return scopeSelect;
+  return pickerComponent;
+};
+
+global.document = {
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  dispatchEvent(event) {
+    dispatchedEvents.push(event);
+    const list = docListeners.get(event.type) || [];
+    for (const fn of list) fn(event);
+    return true;
+  },
+  querySelectorAll(sel) { return sel === '[data-context-preview]' ? [root] : []; },
+  createElement(tag) { return new FakeElement(tag); },
+  body: new FakeElement('body'),
+};
+global.location = { href: `http://testserver/dashboard/context-preview?scope=${scopeId}`, pathname: '/dashboard/context-preview' };
+
+let copiedText = null;
+Object.defineProperty(global, 'navigator', {
+  value: { clipboard: { writeText: async text => { copiedText = text; } } },
+  configurable: true,
+});
+
+const previewCalls = [];
+const scopeOptionCalls = [];
+global.fetch = (url, opts = {}) => {
+  let resolveFn, rejectFn;
+  const promise = new Promise((resolve, reject) => { resolveFn = resolve; rejectFn = reject; });
+  const entry = { url: String(url), opts, resolve: resolveFn, reject: rejectFn };
+  if (String(url).startsWith('/dashboard/scope-options')) {
+    scopeOptionCalls.push(entry);
+  } else {
+    previewCalls.push(entry);
+  }
+  return promise;
+};
+
+eval(fs.readFileSync(process.argv[1], 'utf8'));
+for (const fn of (docListeners.get('DOMContentLoaded') || [])) fn();
+eval(process.argv[2]);
+
+(async () => {
+  const payload604 = 'A'.repeat(604);
+  assert.strictEqual(Buffer.byteLength(payload604, 'utf8'), 604);
+
+  // Case A: First preview is in-flight (delayed); session expires and Scope picker gets 401;
+  // then the earlier 200 preview response with 604 bytes is released.
+  queryInput.value = 'How do we release this project?';
+  form.dispatch('submit', { preventDefault() {} });
+  assert.strictEqual(previewCalls.length, 1);
+  assert.strictEqual(submitBtn.disabled, true);
+
+  const searchDone = pickerInstance.triggerSearch('expired-check');
+  assert.strictEqual(scopeOptionCalls.length, 1);
+  scopeOptionCalls[0].resolve({ status: 401, ok: false, json: async () => ({ error: { code: 'unauthorized' } }) });
+  await searchDone;
+  await new Promise(r => setImmediate(r));
+
+  // Session expiry must abort & invalidate the pending preview and render the unauthorized error.
+  assert.strictEqual(dispatchedEvents.filter(e => e.type === 'dashboard:session-expired').length, 1);
+  assert.strictEqual(previewCalls[0].opts.signal.aborted, true);
+  assert.strictEqual(submitBtn.disabled, false);
+  assert.strictEqual(spinner.hidden, true);
+  assert.strictEqual(errorBox.hidden, false);
+  assert.strictEqual(errorBox.dataset.errorKind, 'unauthorized');
+  assert.strictEqual(errorAction.hidden, false);
+  assert.strictEqual(copyBtn.disabled, true);
+
+  // Now release the earlier delayed 200 preview response carrying 604 bytes.
+  previewCalls[0].resolve({
+    status: 200,
+    ok: true,
+    json: async () => ({
+      scope_id: scopeId,
+      status: 'ready',
+      content: payload604,
+      content_bytes: 604,
+      budget_bytes: 4096,
+      receipt_state: 'missing',
+      receipt: null,
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  // Must NOT render the 604 bytes, and Copy must NOT transfer anything.
+  assert.strictEqual(textCard.hidden, true);
+  assert.strictEqual(summaryCard.hidden, true);
+  assert.strictEqual(contentPre.textContent, '');
+  assert.strictEqual(errorBox.hidden, false);
+  assert.strictEqual(errorBox.dataset.errorKind, 'unauthorized');
+  assert.strictEqual(copyBtn.disabled, true);
+  copyBtn.dispatch('click');
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(copiedText, null);
+
+  // Case B: Preview response headers already arrived and body JSON is delayed while picker returns 401.
+  form.dispatch('submit', { preventDefault() {} });
+  assert.strictEqual(previewCalls.length, 2);
+  let resolveJson;
+  const jsonPromise = new Promise(resolve => { resolveJson = resolve; });
+  previewCalls[1].resolve({ status: 200, ok: true, json: () => jsonPromise });
+  await new Promise(r => setImmediate(r));
+
+  const searchDone2 = pickerInstance.triggerSearch('expired-during-json');
+  assert.strictEqual(scopeOptionCalls.length, 2);
+  scopeOptionCalls[1].resolve({ status: 401, ok: false, json: async () => ({ error: { code: 'unauthorized' } }) });
+  await searchDone2;
+  await new Promise(r => setImmediate(r));
+
+  resolveJson({
+    scope_id: scopeId,
+    status: 'ready',
+    content: payload604,
+    content_bytes: 604,
+    budget_bytes: 4096,
+    receipt_state: 'missing',
+    receipt: null,
+  });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(textCard.hidden, true);
+  assert.strictEqual(contentPre.textContent, '');
+  assert.strictEqual(errorBox.dataset.errorKind, 'unauthorized');
+  assert.strictEqual(copyBtn.disabled, true);
+  copyBtn.dispatch('click');
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(copiedText, null);
+
+  // Case C: Already-rendered preview is also cleared and Copy disabled if picker later reports 401.
+  form.dispatch('submit', { preventDefault() {} });
+  assert.strictEqual(previewCalls.length, 3);
+  previewCalls[2].resolve({
+    status: 200,
+    ok: true,
+    json: async () => ({
+      scope_id: scopeId,
+      status: 'ready',
+      content: payload604,
+      content_bytes: 604,
+      budget_bytes: 4096,
+      receipt_state: 'missing',
+      receipt: null,
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(contentPre.textContent, payload604);
+  assert.strictEqual(copyBtn.disabled, false);
+
+  const searchDone3 = pickerInstance.triggerSearch('expired-after-render');
+  assert.strictEqual(scopeOptionCalls.length, 3);
+  scopeOptionCalls[2].resolve({ status: 401, ok: false, json: async () => ({ error: { code: 'unauthorized' } }) });
+  await searchDone3;
+  await new Promise(r => setImmediate(r));
+
+  assert.strictEqual(textCard.hidden, true);
+  assert.strictEqual(contentPre.textContent, '');
+  assert.strictEqual(copyBtn.disabled, true);
+  assert.strictEqual(errorBox.dataset.errorKind, 'unauthorized');
+  copyBtn.dispatch('click');
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(copiedText, null);
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+
+    result = subprocess.run(
+        [node, "-e", harness, str(script_path), picker_script, scope],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+
+
+def test_prepare_timeout_budget_honors_runtime_inference_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preview preparation must use a deadline derived from the runtime's configured inference budget."""
+    cases = [
+        (
+            "default-30s",
+            InferenceConfig(),
+            RuntimeConfig(),
+            40.5,
+        ),
+        (
+            "custom-rerank-and-embedding",
+            InferenceConfig(generation_timeout_seconds=30.0, rerank_timeout_seconds=45.0),
+            RuntimeConfig(recall_embedding_timeout_seconds=5.0),
+            60.0,
+        ),
+        (
+            "operation-budget-narrowed",
+            InferenceConfig(
+                generation_timeout_seconds=60.0,
+                generation_operation_budgets={"memory.rerank": GenerationOperationBudgetConfig(timeout_seconds=25.0)},
+            ),
+            RuntimeConfig(),
+            35.5,
+        ),
+        (
+            "small-inference-floored-at-dashboard-default",
+            InferenceConfig(generation_timeout_seconds=5.0),
+            RuntimeConfig(),
+            DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        ),
+    ]
+
+    for index, (label, inference_cfg, runtime_cfg, expected_timeout) in enumerate(cases):
+        app = create_server_app(
+            settings=ServerSettings(
+                database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/timeout-{index}.db"),
+                dashboard=DashboardConfig(enabled=True),
+                mcp=McpConfig(enabled=False),
+                inference=inference_cfg,
+                runtime=runtime_cfg,
+            ),
+        )
+        with TestClient(app) as client:
+            scope = create_scope(client, f"Timeout {label}")["scope_id"]
+            dummy_request = Request({"type": "http", "app": app})
+            assert configured_prepare_timeout_seconds(dummy_request) == pytest.approx(expected_timeout)
+
+            observed_timeouts: list[float | None] = []
+            original_send = DashboardAPI.send
+
+            async def spy_send(
+                self,
+                method: str,
+                path: str,
+                payload: dict[str, Any] | None = None,
+                headers: dict[str, str] | None = None,
+                *,
+                timeout_seconds: float | None = DEFAULT_REQUEST_TIMEOUT_SECONDS,
+                _orig=original_send,
+                _seen=observed_timeouts,
+            ):
+                if path == "/v1/context/prepare":
+                    _seen.append(timeout_seconds)
+                return await _orig(self, method, path, payload, headers=headers, timeout_seconds=timeout_seconds)
+
+            monkeypatch.setattr(DashboardAPI, "send", spy_send)
+            response = client.post(
+                "/dashboard/context-preview/run",
+                json={
+                    "scope_id": scope,
+                    "query": "How do we release this project?",
+                    "families": ["memory"],
+                    "max_bytes": 4096,
+                },
+                headers=ORIGIN,
+            )
+            assert response.status_code == 200, response.text
+            assert observed_timeouts == [pytest.approx(expected_timeout)]
+
+
+def test_slow_prepare_within_inference_budget_succeeds_past_default_dashboard_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preparation slower than DashboardAPI's fixed timeout succeeds within its inference budget, and still times out past it."""
+    app = create_server_app(
+        settings=ServerSettings(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path}/slow-prepare.db"),
+            dashboard=DashboardConfig(enabled=True),
+            mcp=McpConfig(enabled=False),
+        ),
+    )
+    with TestClient(app) as client:
+        scope = create_scope(client, "Slow rerank preview")["scope_id"]
+        saved = client.post(
+            "/v1/memory/remember",
+            json={
+                "scope_id": scope,
+                "kind": "fact",
+                "text": "Release project checklist: wait for reranking within the inference timeout.",
+            },
+        )
+        assert saved.status_code == 200, saved.text
+
+        # Shrink time scale to keep the test fast while reproducing a 20s default vs 30s inference budget:
+        # Dashboard fixed default = 0.05s, configured preparation budget = 0.30s + 0.05s + 0.05s = 0.40s.
+        monkeypatch.setattr(dashboard_api_module, "DEFAULT_REQUEST_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(context_preview_module, "DEFAULT_REQUEST_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(context_preview_module, "PREPARE_TIMEOUT_HEADROOM_SECONDS", 0.05)
+        monkeypatch.setitem(app.state.dashboard_runtime_configuration, "rerank_timeout_seconds", 0.30)
+        monkeypatch.setitem(app.state.dashboard_runtime_configuration, "recall_embedding_timeout_seconds", 0.05)
+        monkeypatch.setattr(app.state.application, "recall_embedding_timeout_seconds", 0.05)
+        assert configured_prepare_timeout_seconds(Request({"type": "http", "app": app})) == pytest.approx(0.40)
+
+        delay_seconds = 0.15
+        original_for_scope = app.state.application.context.for_scope
+
+        def slow_for_scope(scope_id: str):
+            scoped = original_for_scope(scope_id)
+            original_prepare = scoped.prepare
+
+            async def delayed_prepare(*args: Any, **kwargs: Any):
+                await asyncio.sleep(delay_seconds)
+                return await original_prepare(*args, **kwargs)
+
+            scoped.prepare = delayed_prepare
+            return scoped
+
+        monkeypatch.setattr(app.state.application.context, "for_scope", slow_for_scope)
+
+        # Within the configured preparation budget (0.15s > 0.05s default, < 0.40s budget): succeeds!
+        ok_response = client.post(
+            "/dashboard/context-preview/run",
+            json={
+                "scope_id": scope,
+                "query": "How do we release this project?",
+                "families": ["memory"],
+                "max_bytes": 4096,
+            },
+            headers=ORIGIN,
+        )
+        assert ok_response.status_code == 200, ok_response.text
+        data = ok_response.json()
+        assert data["status"] == "ready"
+        assert "wait for reranking within the inference timeout" in data["content"]
+
+        # Exceeding the configured preparation budget (0.60s > 0.40s): still cancels and returns 503.
+        delay_seconds = 0.60
+        timed_out = client.post(
+            "/dashboard/context-preview/run",
+            json={
+                "scope_id": scope,
+                "query": "How do we release this project?",
+                "families": ["memory"],
+                "max_bytes": 4096,
+            },
+            headers=ORIGIN,
+        )
+        assert timed_out.status_code == 503, timed_out.text
+        assert timed_out.json()["error"]["code"] == "service_unavailable"

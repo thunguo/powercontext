@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from contextlib import suppress
 from typing import Any
 
@@ -27,7 +28,7 @@ from fastapi.responses import JSONResponse
 from powercontext.builtin.runtime.models import PreparedContext
 from powercontext.builtin.runtime.receipt import PreparedContextReceipt
 from powercontext.http._generated.models import PreparedContextReceipt as PublicReceipt
-from powercontext.server.dashboard.api import DashboardAPI, ReadError
+from powercontext.server.dashboard.api import DEFAULT_REQUEST_TIMEOUT_SECONDS, DashboardAPI, ReadError
 from powercontext.server.dashboard.presenters import artifact_destination
 from powercontext.server.dashboard.session import same_origin
 
@@ -40,6 +41,9 @@ MAX_BUDGET_BYTES = 32768
 DEFAULT_BUDGET_BYTES = 8000
 MAX_QUERY_CHARS = 8192
 MAX_REQUEST_BODY_BYTES = 64 * 1024
+DEFAULT_INFERENCE_TIMEOUT_SECONDS = 30.0
+DEFAULT_RECALL_EMBEDDING_TIMEOUT_SECONDS = 0.5
+PREPARE_TIMEOUT_HEADROOM_SECONDS = 10.0
 
 # Fixed section order and default limits totaling 8 (matching default context_assembly_max_entries).
 # Atomic Memory maps to "memory" in assembly.sections even when receipt items say "atomic-memory".
@@ -105,6 +109,54 @@ def configured_max_entries(request: Request) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
         return value
     return DEFAULT_MAX_ENTRIES
+
+
+def _positive_seconds(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+def configured_prepare_timeout_seconds(request: Request) -> float:
+    """Return a preview deadline accommodating the runtime's configured preparation budget."""
+    runtime_cfg = getattr(request.app.state, "dashboard_runtime_configuration", None)
+    config_map = runtime_cfg if isinstance(runtime_cfg, dict) else {}
+
+    rerank_timeout = _positive_seconds(config_map.get("rerank_timeout_seconds"))
+    generation_timeout = _positive_seconds(config_map.get("generation_timeout_seconds"))
+    inference_timeout = (
+        rerank_timeout
+        if rerank_timeout is not None
+        else generation_timeout
+        if generation_timeout is not None
+        else DEFAULT_INFERENCE_TIMEOUT_SECONDS
+    )
+
+    application = getattr(request.app.state, "application", None)
+    embedding_timeout = _positive_seconds(getattr(application, "recall_embedding_timeout_seconds", None))
+    if embedding_timeout is None:
+        embedding_timeout = _positive_seconds(config_map.get("recall_embedding_timeout_seconds"))
+    if embedding_timeout is None:
+        embedding_timeout = DEFAULT_RECALL_EMBEDDING_TIMEOUT_SECONDS
+
+    rerank_rounds = 1
+    policy = getattr(application, "recall_sufficiency_policy", None)
+    if (
+        policy is not None
+        and getattr(policy, "rerank_enabled", False)
+        and getattr(policy, "allow_expansion_with_rerank", False)
+    ):
+        extra_rounds = getattr(policy, "max_rounds", 0)
+        if isinstance(extra_rounds, int) and not isinstance(extra_rounds, bool) and extra_rounds > 0:
+            rerank_rounds += extra_rounds
+
+    return max(
+        DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        inference_timeout * rerank_rounds + embedding_timeout + PREPARE_TIMEOUT_HEADROOM_SECONDS,
+    )
 
 
 def fit_section_limits(
@@ -402,7 +454,12 @@ async def run_preview(request: Request) -> JSONResponse:
     ctx["scope"] = prepare_payload["scope_id"]
     api = DashboardAPI(request)
     try:
-        response = await api.send("POST", "/v1/context/prepare", prepare_payload)
+        response = await api.send(
+            "POST",
+            "/v1/context/prepare",
+            prepare_payload,
+            timeout_seconds=configured_prepare_timeout_seconds(request),
+        )
     except ReadError as error:
         return _json_response(
             {"error": {"code": error.code, "request_id": error.request_id}},

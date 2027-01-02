@@ -257,6 +257,19 @@ limitations under the License.
       clearResults();
     }
 
+    function invalidateSession() {
+      // Session expiry from another Dashboard request invalidates any pending or displayed preview.
+      state.seq += 1;
+      if (state.controller) {
+        state.controller.abort();
+        state.controller = null;
+      }
+      if (state.inFlight) {
+        setBusy(false);
+      }
+      renderError('unauthorized', null);
+    }
+
     function markStaleOnEdit() {
       // Editing inputs supersedes any in-flight request so late responses cannot overwrite the view.
       state.seq += 1;
@@ -638,6 +651,7 @@ limitations under the License.
     return {
       state,
       resetAll,
+      invalidateSession,
       destroy() {
         state.seq += 1;
         state.controller?.abort();
@@ -660,6 +674,24 @@ limitations under the License.
       if (instance) instances.set(root, instance);
     });
   }
+
+  function invalidateSessions() {
+    for (const [root, instance] of instances) {
+      if (!root.isConnected) {
+        instance.destroy();
+        instances.delete(root);
+        continue;
+      }
+      instance.invalidateSession();
+    }
+  }
+
+  document.addEventListener('dashboard:session-expired', invalidateSessions);
+
+  document.addEventListener('htmx:afterRequest', event => {
+    if (event.detail?.xhr?.status !== 401) return;
+    invalidateSessions();
+  });
 
   document.addEventListener('htmx:beforeRequest', event => {
     const path = event.detail.pathInfo?.finalRequestPath || event.detail.pathInfo?.requestPath;

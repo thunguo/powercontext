@@ -56,6 +56,8 @@ def runtime_configuration(config: BuiltinConfig) -> dict[str, Any]:
         "generation_configured": config.inference.generation_model is not None,
         "generation_concurrency": runtime.generation_concurrency,
         "generation_timeout_seconds": config.inference.generation_timeout_seconds,
+        "rerank_timeout_seconds": config.inference.generation_limits("memory.rerank").timeout_seconds,
+        "recall_embedding_timeout_seconds": runtime.recall_embedding_timeout_seconds,
         "max_workers": runtime.artifact_processing_max_workers,
         "worker_timeout_seconds": runtime.artifact_processing_worker_timeout_seconds,
     }

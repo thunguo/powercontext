@@ -39,6 +39,7 @@ from powercontext.server.dashboard.errors import ReadError as ReadError
 from powercontext.server.dashboard.session import authentication_headers
 
 SEARCH_LIMIT = 200
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 20.0
 
 
 def segment(value: str) -> str:
@@ -87,10 +88,12 @@ class DashboardAPI:
         path: str,
         payload: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        *,
+        timeout_seconds: float | None = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     ) -> httpx.Response:
         try:
-            async with asyncio.timeout(20):
-                return await self.client.request(method, path, json=payload, headers=headers)
+            async with asyncio.timeout(timeout_seconds):
+                return await self.client.request(method, path, json=payload, headers=headers, timeout=timeout_seconds)
         except (TimeoutError, httpx.HTTPError) as error:
             raise ReadError(503, "service_unavailable") from error
 
