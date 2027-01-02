@@ -24,7 +24,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from secrets import token_urlsafe
 from typing import Any, cast
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import pytest
@@ -38,6 +38,8 @@ from powercontext.builtin.runtime.bootstrap_context import BOOTSTRAP_CONTEXT_TAG
 from powercontext.server.dashboard.api import DashboardAPI, ReadError
 from powercontext.server.dashboard.bootstrap_selection import (
     BOOTSTRAP_TAG,
+    MAX_BODY_BYTES,
+    MAX_NOTES_QUERY_CHARS,
 )
 from powercontext.server.dashboard.bootstrap_selection import (
     is_secret_memory_kind as dashboard_is_secret_memory_kind,
@@ -1089,3 +1091,109 @@ def test_secret_memory_kind_reuses_runtime_exclusion_rule(dashboard: TestClient)
     assert bootstrap.status_code == 200, bootstrap.text
     assert bootstrap.json()["status"] == "empty"
     assert bootstrap.json()["items"] == []
+
+
+def test_long_multibyte_search_query_confirmations_fit_body_budget_and_oversized_body_returns_413(
+    dashboard: TestClient,
+) -> None:
+    scope_id = create_scope(dashboard, "Long Multibyte Search Budget")["scope_id"]
+    memory = _create_memory(dashboard, scope_id, "启动记忆配置说明, 运行 make test。")
+    artifact_id = memory["artifact"]["artifact_id"]
+    _set_tags(dashboard, scope_id, artifact_id, ["workflow"])
+
+    # A 4,000-char Chinese query URL-encodes to >36 KB (above the old 32 KiB cap) and must succeed end to end.
+    chinese_query = "记忆" * 2000
+    assert len(chinese_query) == 4000
+    assert len(urlencode({"q": chinese_query}).encode("ascii")) > 32 * 1024
+
+    page = dashboard.get(
+        "/dashboard/notes",
+        params={
+            "scope": scope_id,
+            "q": chinese_query,
+            "mode": "fts",
+            "artifact": artifact_id,
+            "revision": "1",
+            "lang": "en",
+        },
+    )
+    assert page.status_code == 200, page.text
+    add_form = _extract_bootstrap_forms(_reading_section(page.text))[0]
+    assert add_form.inputs["q"] == chinese_query
+    assert len(urlencode(add_form.inputs).encode("ascii")) > 36_000
+
+    added_redirect = dashboard.post(
+        add_form.action,
+        data=add_form.inputs,
+        headers={"Origin": ORIGIN},
+        follow_redirects=False,
+    )
+    assert added_redirect.status_code == 303, added_redirect.text
+    redirect_query = parse_qs(urlsplit(added_redirect.headers["location"]).query)
+    assert redirect_query.get("bootstrap_status") == ["added"]
+    assert redirect_query.get("q") == [chinese_query]
+    assert set(_get_tags(dashboard, scope_id, artifact_id)[0]) == {"workflow", BOOTSTRAP_CONTEXT_TAG}
+
+    # Following the redirect keeps the 4,000-char Chinese query and supports removing with it too.
+    after_add = dashboard.get(added_redirect.headers["location"])
+    assert after_add.status_code == 200, after_add.text
+    remove_form = _extract_bootstrap_forms(_reading_section(after_add.text))[0]
+    assert remove_form.inputs["action"] == "remove"
+    assert remove_form.inputs["q"] == chinese_query
+    assert len(urlencode(remove_form.inputs).encode("ascii")) > 36_000
+
+    removed_redirect = dashboard.post(
+        remove_form.action,
+        data=remove_form.inputs,
+        headers={"Origin": ORIGIN},
+        follow_redirects=False,
+    )
+    assert removed_redirect.status_code == 303, removed_redirect.text
+    removed_query = parse_qs(urlsplit(removed_redirect.headers["location"]).query)
+    assert removed_query.get("bootstrap_status") == ["removed"]
+    assert removed_query.get("q") == [chinese_query]
+    assert _get_tags(dashboard, scope_id, artifact_id)[0] == ["workflow"]
+
+    # Even the maximum 8,192 4-byte UTF-8 character query (~98 KB URL-encoded) stays within MAX_BODY_BYTES.
+    max_utf8_query = "𠀀" * MAX_NOTES_QUERY_CHARS
+    assert len(urlencode({"q": max_utf8_query}).encode("ascii")) == MAX_NOTES_QUERY_CHARS * 12 + 2
+    max_payload = {
+        "scope": scope_id,
+        "artifact_id": artifact_id,
+        "revision": "1",
+        "action": "add",
+        "expected_etag": '"stale-etag"',
+        "period": "7d",
+        "note_state": "active",
+        "q": max_utf8_query,
+        "mode": "fts",
+    }
+    assert len(urlencode(max_payload).encode("ascii")) <= MAX_BODY_BYTES
+    max_conflict = dashboard.post(
+        "/dashboard/notes/bootstrap-selection?lang=en",
+        data=max_payload,
+        headers={"Origin": ORIGIN},
+        follow_redirects=False,
+    )
+    assert max_conflict.status_code == 412, max_conflict.text
+    push_query = parse_qs(urlsplit(max_conflict.headers["HX-Push-Url"]).query)
+    assert push_query.get("q") == [max_utf8_query]
+    assert _get_tags(dashboard, scope_id, artifact_id)[0] == ["workflow"]
+
+    # Payloads exceeding MAX_BODY_BYTES are still rejected with HTTP 413 without modifying tags.
+    _, current_etag = _get_tags(dashboard, scope_id, artifact_id)
+    oversized = dashboard.post(
+        "/dashboard/notes/bootstrap-selection?lang=en",
+        data={
+            "scope": scope_id,
+            "artifact_id": artifact_id,
+            "revision": "1",
+            "action": "add",
+            "expected_etag": current_etag,
+            "q": "a" * (MAX_BODY_BYTES + 1),
+        },
+        headers={"Origin": ORIGIN},
+        follow_redirects=False,
+    )
+    assert oversized.status_code == 413, oversized.text
+    assert _get_tags(dashboard, scope_id, artifact_id)[0] == ["workflow"]

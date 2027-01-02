@@ -39,7 +39,11 @@ from powercontext.server.dashboard.revisions import _can_replace
 
 BOOTSTRAP_TAG = BOOTSTRAP_CONTEXT_TAG
 BOOTSTRAP_ACTIONS = frozenset({"add", "remove"})
-MAX_BODY_BYTES = 32 * 1024
+MAX_NOTES_QUERY_CHARS = 8192
+# Worst-case application/x-www-form-urlencoded body for supported fields:
+# q (up to 8,192 4-byte UTF-8 chars -> 98,304 bytes) plus bounded scope,
+# artifact, ETag, and pagination state.
+MAX_BODY_BYTES = 128 * 1024
 _PRESERVED_QUERY_KEYS = (
     "period",
     "note_state",
@@ -109,7 +113,7 @@ def _preserved_query_params(form: Any) -> dict[str, str]:
     if preserved.get("note_state") not in {None, "active", "forgotten", "merged", "retired"}:
         preserved.pop("note_state", None)
     cleaned_query = preserved.get("q", "").strip()
-    if not cleaned_query or len(cleaned_query) > 8192:
+    if not cleaned_query or len(cleaned_query) > MAX_NOTES_QUERY_CHARS:
         preserved.pop("q", None)
         preserved.pop("mode", None)
         preserved.pop("notes_page", None)
