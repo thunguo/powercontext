@@ -539,50 +539,43 @@ def test_stat_reuse_boundary_respects_coarse_granularity_and_hits_old_files(
     assert fast_hit.content_identity == initial.content_identity
 
 
-def _track_fsyncs(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Path], list[str]]:
-    """Record every path whose open file descriptor is fsynced, plus current.json replace events."""
-    real_open = os.open
-    real_close = os.close
+def _track_fsyncs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[int, int]], list[tuple[str, tuple[int, int] | None]]]:
+    """Record every inode whose open descriptor is fsynced, plus current.json replace events."""
     real_fsync = os.fsync
     real_replace = os.replace
-    open_paths: dict[int, Path] = {}
-    fsynced: list[Path] = []
-    events: list[str] = []
-
-    def tracking_open(path: Any, *args: Any, **kwargs: Any) -> int:
-        fd = real_open(path, *args, **kwargs)
-        if not kwargs.get("dir_fd") and isinstance(path, (str, os.PathLike)):
-            open_paths[fd] = Path(path)
-        return fd
-
-    def tracking_close(fd: int) -> None:
-        open_paths.pop(fd, None)
-        real_close(fd)
+    fsynced_inodes: list[tuple[int, int]] = []
+    events: list[tuple[str, tuple[int, int] | None]] = []
 
     def tracking_fsync(fd: int) -> None:
         real_fsync(fd)
-        tracked = open_paths.get(fd)
-        if tracked is not None:
-            fsynced.append(tracked)
-            events.append(f"fsync:{tracked.parent.name}/{tracked.name}")
+        st = os.fstat(fd)
+        key = (st.st_dev, st.st_ino)
+        fsynced_inodes.append(key)
+        events.append(("fsync", key))
 
     def tracking_replace(src: Any, dst: Any) -> None:
         dst_path = Path(dst)
         if dst_path.name == "current.json":
-            events.append("replace:current.json")
+            events.append(("replace:current.json", None))
         real_replace(src, dst)
 
-    monkeypatch.setattr(os, "open", tracking_open)
-    monkeypatch.setattr(os, "close", tracking_close)
     monkeypatch.setattr(os, "fsync", tracking_fsync)
     monkeypatch.setattr(os, "replace", tracking_replace)
-    return fsynced, events
+    return fsynced_inodes, events
+
+
+def _inode(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (st.st_dev, st.st_ino)
 
 
 def test_staged_payloads_and_worker_and_fallback_copies_are_fsynced_before_publish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import json
+    import resource
 
     from powercontext.builtin.code import worker
     from powercontext.builtin.code.capture import digest_bytes, link_or_write_private
@@ -596,7 +589,7 @@ def test_staged_payloads_and_worker_and_fallback_copies_are_fsynced_before_publi
         },
     )
     cache_dir = tmp_path / "cache"
-    fsynced, events = _track_fsyncs(monkeypatch)
+    fsynced_inodes, events = _track_fsyncs(monkeypatch)
 
     service = CodeService(
         CodeConfig(
@@ -610,18 +603,21 @@ def test_staged_payloads_and_worker_and_fallback_copies_are_fsynced_before_publi
 
     manifests = list(cache_dir.glob("*/generation-*/manifest.json"))
     assert len(manifests) == 1
+    gen_dir = manifests[0].parent
     manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
-    replace_idx = events.index("replace:current.json")
-    before_replace = set(events[:replace_idx])
+    replace_idx = events.index(("replace:current.json", None))
+    before_replace = {key for kind, key in events[:replace_idx] if kind == "fsync" and key is not None}
 
     for record in manifest["included_files"].values():
-        assert f"fsync:source/{record['sha256']}" in before_replace
-        assert f"fsync:diagnostics/{record['extraction_key']}.json" in before_replace
-    assert any(event.endswith("/manifest.json") for event in before_replace)
-    assert any(event.endswith("/reader.lock") for event in before_replace)
+        assert _inode(gen_dir / "source" / record["sha256"]) in before_replace
+        assert _inode(gen_dir / "diagnostics" / f"{record['extraction_key']}.json") in before_replace
+    assert _inode(gen_dir / "manifest.json") in before_replace
+    assert _inode(gen_dir / "reader.lock") in before_replace
 
-    # Verify worker.run() fsyncs newly extracted fact payloads in-process.
-    fsynced.clear()
+    # Verify worker.run() fsyncs newly extracted fact payloads in-process without
+    # permanently capping the pytest worker's own RLIMIT_AS on Linux.
+    fsynced_inodes.clear()
+    monkeypatch.setattr(resource, "setrlimit", lambda *_args, **_kwargs: None)
     staging = tmp_path / "worker-staging"
     (staging / "source").mkdir(parents=True)
     (staging / "facts").mkdir(parents=True)
@@ -638,17 +634,17 @@ def test_staged_payloads_and_worker_and_fallback_copies_are_fsynced_before_publi
         encoding="utf-8",
     )
     worker.run(job_file)
-    assert (staging / "facts" / "fact-key-c.json") in fsynced
+    assert _inode(staging / "facts" / "fact-key-c.json") in fsynced_inodes
 
     # Verify link_or_write_private() fsyncs when falling back to a copy across filesystems.
-    fsynced.clear()
+    fsynced_inodes.clear()
     src_blob = tmp_path / "src-blob"
     dst_blob = tmp_path / "dst-blob"
     src_blob.write_bytes(b"payload")
     monkeypatch.setattr(os, "link", lambda _s, _d: (_ for _ in ()).throw(OSError("cross-device link")))
     link_or_write_private(src_blob, dst_blob, b"payload")
     assert dst_blob.read_bytes() == b"payload"
-    assert dst_blob in fsynced
+    assert _inode(dst_blob) in fsynced_inodes
 
 
 def test_incremental_sync_hardlinks_unchanged_diagnostics_and_fsyncs_only_new_files(
@@ -692,50 +688,46 @@ def test_incremental_sync_hardlinks_unchanged_diagnostics_and_fsyncs_only_new_fi
     # - pkg/d.py has unchanged source/facts (hardlinked) and corrupted previous diagnostics (rewritten + fsynced).
     (repo / "pkg/a.py").write_text("def helper2():\n    return 1\n", encoding="utf-8")
 
-    fsynced, events = _track_fsyncs(monkeypatch)
+    fsynced_inodes, events = _track_fsyncs(monkeypatch)
     synced = service.sync("scope-1")
     assert synced["status"] == "ready"
     assert synced["extracted_files"] == 1
 
     gen2_dir = binding_dir / json.loads(pointer_file.read_text(encoding="utf-8"))["current"]["directory"]
     gen2_manifest = json.loads((gen2_dir / "manifest.json").read_text(encoding="utf-8"))
-    replace_idx = events.index("replace:current.json")
-    before_replace = set(events[:replace_idx])
-
-    def inode(path: Path) -> tuple[int, int]:
-        st = path.stat()
-        return (st.st_dev, st.st_ino)
+    replace_idx = events.index(("replace:current.json", None))
+    before_replace = {key for kind, key in events[:replace_idx] if kind == "fsync" and key is not None}
 
     # pkg/c.py: completely unchanged -> source, facts, and diagnostics are all hardlinked with zero payload fsyncs.
     c_rec = gen2_manifest["included_files"]["pkg/c.py"]
-    assert inode(gen2_dir / "source" / c_rec["sha256"]) == inode(gen1_dir / "source" / c_rec["sha256"])
-    assert inode(gen2_dir / "facts" / f"{c_rec['extraction_key']}.json") == inode(
+    assert _inode(gen2_dir / "source" / c_rec["sha256"]) == _inode(gen1_dir / "source" / c_rec["sha256"])
+    assert _inode(gen2_dir / "facts" / f"{c_rec['extraction_key']}.json") == _inode(
         gen1_dir / "facts" / f"{c_rec['extraction_key']}.json"
     )
-    assert inode(gen2_dir / "diagnostics" / f"{c_rec['extraction_key']}.json") == inode(
+    assert _inode(gen2_dir / "diagnostics" / f"{c_rec['extraction_key']}.json") == _inode(
         gen1_dir / "diagnostics" / f"{c_rec['extraction_key']}.json"
     )
-    assert f"fsync:source/{c_rec['sha256']}" not in before_replace
-    assert f"fsync:diagnostics/{c_rec['extraction_key']}.json" not in before_replace
+    assert _inode(gen2_dir / "source" / c_rec["sha256"]) not in before_replace
+    assert _inode(gen2_dir / "diagnostics" / f"{c_rec['extraction_key']}.json") not in before_replace
 
     # pkg/a.py: modified -> new source and diagnostics must be fsynced before current.json switches.
     a_rec = gen2_manifest["included_files"]["pkg/a.py"]
-    assert f"fsync:source/{a_rec['sha256']}" in before_replace
-    assert f"fsync:diagnostics/{a_rec['extraction_key']}.json" in before_replace
+    assert _inode(gen2_dir / "source" / a_rec["sha256"]) in before_replace
+    assert _inode(gen2_dir / "diagnostics" / f"{a_rec['extraction_key']}.json") in before_replace
 
     # pkg/b.py: unchanged source/facts hardlinked, changed diagnostics rewritten + fsynced.
     b_rec = gen2_manifest["included_files"]["pkg/b.py"]
-    assert inode(gen2_dir / "source" / b_rec["sha256"]) == inode(gen1_dir / "source" / b_rec["sha256"])
-    assert inode(gen2_dir / "diagnostics" / f"{b_rec['extraction_key']}.json") != inode(
+    assert _inode(gen2_dir / "source" / b_rec["sha256"]) == _inode(gen1_dir / "source" / b_rec["sha256"])
+    assert _inode(gen2_dir / "diagnostics" / f"{b_rec['extraction_key']}.json") != _inode(
         gen1_dir / "diagnostics" / f"{b_rec['extraction_key']}.json"
     )
-    assert f"fsync:diagnostics/{b_rec['extraction_key']}.json" in before_replace
+    assert _inode(gen2_dir / "diagnostics" / f"{b_rec['extraction_key']}.json") in before_replace
 
     # pkg/d.py: corrupt previous diagnostics replaced durably with fresh fsynced file.
     d_rec = gen2_manifest["included_files"]["pkg/d.py"]
     assert (gen2_dir / "diagnostics" / f"{d_rec['extraction_key']}.json").read_bytes() == b'{"items":[]}'
-    assert inode(gen2_dir / "diagnostics" / f"{d_rec['extraction_key']}.json") != inode(
+    assert _inode(gen2_dir / "diagnostics" / f"{d_rec['extraction_key']}.json") != _inode(
         gen1_dir / "diagnostics" / f"{d_rec['extraction_key']}.json"
     )
-    assert f"fsync:diagnostics/{d_rec['extraction_key']}.json" in before_replace
-    assert fsynced  # sanity check tracker recorded real descriptors
+    assert _inode(gen2_dir / "diagnostics" / f"{d_rec['extraction_key']}.json") in before_replace
+    assert fsynced_inodes  # sanity check tracker recorded real descriptors
