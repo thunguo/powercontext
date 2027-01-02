@@ -8,9 +8,9 @@
   "prompts": {
     "coding": {
       "builtin_version": "powercontext.atomic-memory.extract.coding.v5",
-      "compiled_digest": "10add2c0dfd16ad0a4720fa84b16ddcffb687df7e7e4f291e9383ec9bf1e32d7",
+      "compiled_digest": "4d20123c22f33acd824f02d493822abc61170c520abdf7c6359a4c8541b4b5b1",
       "definition_version": "powercontext.prompt.atomic-memory.extract.v2",
-      "instructions_sha256": "82f61d4296ce08ea5b8d7ac9f5ac5169a8cbb37f2668235fcac3fc82b9889199",
+      "instructions_sha256": "efb4e06598efecf31cbf407dd9d5147852336b4b0e3010c005fea17df9b6758e",
       "key": "atomic_memory.extract"
     },
     "conversation": {
@@ -36,5 +36,5 @@
   },
   "run_id": "atomic-extraction-20270102-coding-v5",
   "schema_version": "powercontext.atomic-memory-extraction-run.v1",
-  "started_at": "2027-01-02T11:01:35.399464Z"
+  "started_at": "2027-01-02T14:39:38.153116Z"
 }

@@ -102,13 +102,14 @@ def atomic_memory_extraction_instructions(
     profile: MemoryExtractionProfile, *, include_default_guidance: bool = True
 ) -> str:
     selection = (
-        "Keep durable preferences, lasting design decisions with their rationale, project constraints, "
-        "required environment variables, expensive-to-rediscover repository facts, and specific unfinished steps "
-        "needed to resume work. Exclude ordinary logs, temporary steps, cheaply recoverable code facts, "
-        "transient machine-specific observations (locally installed tool or interpreter versions, missing local "
-        "tools, checkout-specific absolute paths), one-off test run outcomes, dirty working-tree status, and "
-        "routine descriptions of what a patch changed without a lasting design rationale. From mixed transcripts, "
-        "keep only durable repository facts or unfinished resume steps."
+        "Keep durable preferences, lasting design decisions with rationale, project constraints, "
+        "required environment variables, hard-to-rediscover repo facts, and unfinished steps needed to "
+        "resume work. Exclude logs, temporary steps, easily read code facts, local machine state "
+        "(installed tool/interpreter versions, missing local tools, checkout paths, ephemeral PIDs/ports), "
+        "one-off test output, dirty tree/temporary branch/PR/issue/debugging status, and routine patch "
+        "summaries without lasting rationale. From mixed transcripts, keep only durable facts or resume "
+        "steps; keep version bounds and code/config values exact and keep source prose language (Chinese "
+        "stays Chinese, English stays English)."
         if profile is MemoryExtractionProfile.CODING
         else "Keep reusable personal facts, preferences, relationships, plans, experiences and historical events. "
         "Preserve exact entities, quantities, dates, reasons, outcomes and applicability."

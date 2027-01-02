@@ -13,7 +13,7 @@
 
 ## Prompt identities
 
-- `coding`: `powercontext.atomic-memory.extract.coding.v5` / `82f61d4296ce08ea5b8d7ac9f5ac5169a8cbb37f2668235fcac3fc82b9889199`
+- `coding`: `powercontext.atomic-memory.extract.coding.v5` / `efb4e06598efecf31cbf407dd9d5147852336b4b0e3010c005fea17df9b6758e`
 - `conversation`: `powercontext.atomic-memory.extract.conversation.v4` / `503f212db750b5d0db4b5e84d6c88ad42f90e8c51bbd0af3d1a9a50e7bb6afc4`
 
 ## Failure classes

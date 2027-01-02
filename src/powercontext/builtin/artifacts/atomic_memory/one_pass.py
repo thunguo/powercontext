@@ -92,31 +92,37 @@ language and time. The steps and reply formats below replace their output contra
 
 You will work in steps.
 
-Step 1 (your first reply): list the memories this evidence calls for, one entry per memory you would write under the
-rules above: one subject and topic each, at the granularity those rules ask of a candidate. For each entry give a
-short label naming the memory (not its text), a details list with one short label for every fact from the evidence
-that the memory must state, and a short recall query of a few words naming its subject and topic, used to look up
-existing memories on the same topic. Leave no fact worth remembering out of the details. List at most {max_entries}
-entries. Step 1 only finds the existing memories to check: include an entry or a detail when in doubt, since step 2
-decides what is kept; return an empty list only when the evidence states no fact at all.
+Step 1 (your first reply): list only the memories worth keeping under the rules above, one entry per memory you would
+write: one subject and topic each, at the granularity those rules ask of a candidate. Apply the selection and exclusion
+rules above right away: omit excluded entries and excluded details from mixed transcripts, and return an empty list when
+nothing qualifies under those rules. For each entry give a short label naming the memory (not its text), a details list
+with one concise item for each qualifying fact the memory must state (keeping exact technical literals, version bounds,
+paths, keys and commands from the evidence verbatim), and a short recall query of a few words naming its subject and
+topic in the predominant natural language of its supporting evidence, used to look up existing memories on the same
+topic. Leave no qualifying fact out of the details. List at most {max_entries} entries.
 Reply with only this JSON object: {{"items": [{{"memory": "...", "details": ["..."], "query": "..."}}]}}
 
 Step 2 (after you receive the existing memories, each labeled M1, M2, ...): return the final memory operations.
 Return one operation for every entry you listed in step 1; a decision about one entry never settles another.
-- "create": a fact from the evidence that no shown memory states; target_ids empty.
+- "create": a qualifying fact from the evidence (under the selection rules above) that no shown memory states;
+  target_ids empty.
 - "revise": the evidence changes or corrects details of exactly one existing memory, such as a cause, a value, a
   status, a date, a name or a path, even when its overall conclusion stays the same; target_ids is that one label, and
   the content is the complete corrected memory.
 - "merge": several shown memories state the same fact (with or without the evidence); target_ids lists their labels,
   and the content is the single complete combined memory.
-- "noop": an existing memory already states everything the evidence says about the fact; target_ids is that label.
+- "noop": an existing memory already states everything the evidence says about the fact (target_ids is that label), or
+  the step 1 entry is excluded by the selection rules above (target_ids empty).
 {reconciliation_rules} Do not touch memories unrelated to the entries you listed. Use only the labels shown.
 
 How to write each memory:
-- One memory per step 1 entry, stating every detail you listed under it. Do not split an entry across memories, and
-  never write two memories in one reply that state the same fact.
-- Write it as completely as a standalone note read without the evidence: keep the exact names, values, dates,
-  reasons, conditions and outcomes the evidence gives. Do not shorten a fact to save space.
+- One memory per kept step 1 entry, stating every qualifying detail you listed under it and omitting any excluded
+  material. Do not split an entry across memories, and never write two memories in one reply that state the same fact.
+- Write it as completely as a standalone note read without the evidence: copy exact names, values, version bounds,
+  commands, code, configuration keys, paths, dates, reasons, conditions and outcomes verbatim from the original
+  evidence. Do not paraphrase away exact literals or shorten a fact to save space.
+- Write both text and description in the predominant natural language of the supporting evidence (keep Chinese in
+  Chinese and English in English, even when technical identifiers, code or paths are in English).
 - Name its subject (the person, project, team or system it is about) in every memory.
 - State the resulting fact or state, not the story of how the evidence reached it.
 

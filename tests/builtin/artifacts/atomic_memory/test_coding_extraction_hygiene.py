@@ -168,18 +168,22 @@ def test_coding_extraction_instructions_cover_hygiene_rules_without_changing_sch
         "powercontext.atomic-memory.extract.conversation.v4"
     )
 
-    # Coding guidance excludes transient machine observations, test outcomes, dirty trees, and routine patch summaries.
+    # Coding guidance excludes local machine state, one-off test output, dirty tree/branch/PR/debugging status,
+    # and routine patch summaries, while preserving exact literals/version bounds and source prose language.
     for phrase in (
-        "transient machine-specific observations",
-        "locally installed tool or interpreter versions",
+        "local machine state",
+        "installed tool/interpreter versions",
         "missing local tools",
-        "checkout-specific absolute paths",
-        "one-off test run outcomes",
-        "dirty working-tree status",
-        "routine descriptions of what a patch changed",
-        "lasting design decisions with their rationale",
+        "checkout paths",
+        "ephemeral PIDs/ports",
+        "one-off test output",
+        "dirty tree/temporary branch/PR/issue/debugging status",
+        "routine patch summaries without lasting rationale",
+        "lasting design decisions with rationale",
         "required environment variables",
-        "specific unfinished steps needed to resume work",
+        "unfinished steps needed to resume work",
+        "version bounds and code/config values exact",
+        "Chinese stays Chinese, English stays English",
     ):
         assert phrase in coding
         assert phrase not in conversation
@@ -193,9 +197,27 @@ def test_coding_extraction_instructions_cover_hygiene_rules_without_changing_sch
     # Candidate schema has no new categories, machine identity, routing, or automatic startup tag fields.
     assert set(AtomicMemoryCandidate.model_fields) == {"kind", "text", "description", "evidence_ids"}
 
-    # One-pass instructions carry the exact same coding extraction rules.
+    # One-pass instructions carry the exact same coding extraction rules, enforce exclusion in step 1 and step 2,
+    # preserve exact version bounds/literals and natural language, and keep custom/deployment guidance intact.
     composed_one_pass = one_pass_instructions(coding)
     assert coding in composed_one_pass
+    assert "Apply the selection and exclusion" in composed_one_pass
+    assert "return an empty list when\nnothing qualifies under those rules" in composed_one_pass
+    assert "step 1 entry is excluded by the selection rules above (target_ids empty)" in composed_one_pass
+    assert "copy exact names, values, version bounds" in composed_one_pass
+    assert "keep Chinese in\n  Chinese and English in English" in composed_one_pass
+    assert "return an empty list only when the evidence states no fact at all" not in composed_one_pass
+
+    for prefixed in (False, True):
+        custom_one_pass = one_pass_instructions(
+            coding,
+            "Scope-owned reconciliation preference.",
+            reconciliation_system_prompt="Deployment reconciliation policy.",
+            evidence_in_prefix=prefixed,
+        )
+        assert "Scope-owned reconciliation preference." in custom_one_pass
+        assert "Deployment reconciliation policy." in custom_one_pass
+        assert coding in custom_one_pass
 
     # Unassigned custom prompts append Scope guidance within the full extraction contract without dropping invariants,
     # while deployment-assigned system prompts replace default coding guidance over deployment_invariants.
@@ -228,9 +250,89 @@ def test_coding_extraction_instructions_cover_hygiene_rules_without_changing_sch
         },
     )
     assert "Deployment-specific coding guidance." in deployment_bound.compiled_instructions
-    assert "transient machine-specific observations" not in deployment_bound.compiled_instructions
+    assert "local machine state" not in deployment_bound.compiled_instructions
     assert "Exclude credentials, secrets" in deployment_bound.compiled_instructions
     assert "reusable procedure is not Atomic Memory" in deployment_bound.compiled_instructions
+
+
+def test_one_pass_drops_excluded_step_one_entry_via_targetless_noop_and_keeps_durable_fact(tmp_path: Path) -> None:
+    """One-pass step 2 can drop a transient step 1 entry with targetless noop while publishing the durable fact."""
+
+    class _DropTransientOnePassConversation:
+        def __init__(self) -> None:
+            self.turns: list[ConversationTurn[Any]] = []
+            self._evidence_ids: list[str] = []
+
+        async def generate(self, turn: ConversationTurn[Any], /) -> GenerationResult[ConversationReply[Any]]:
+            self.turns.append(turn)
+            if len(self.turns) == 1:
+                parsed = json.loads(turn.message.split("\n", 1)[0])
+                self._evidence_ids = [item["evidence_id"] for item in parsed.get("evidence", [])]
+                payload: dict[str, Any] = {
+                    "items": [
+                        {
+                            "memory": "Atlas Python version constraint",
+                            "details": ['requires-python = ">=3.11"'],
+                            "query": "Atlas requires-python >=3.11",
+                        },
+                        {
+                            "memory": "Local laptop Python 3.9.18 observation",
+                            "details": ["/Users/alex/src/atlas python3 3.9.18"],
+                            "query": "local python 3.9.18",
+                        },
+                    ]
+                }
+            else:
+                payload = {
+                    "operations": [
+                        {
+                            "action": "create",
+                            "target_ids": [],
+                            "kind": "constraint",
+                            "text": _EXPECTED_PYTHON_FACT,
+                            "description": "Atlas Python version requirement",
+                            "evidence_ids": list(self._evidence_ids),
+                            "reason": "Persist durable repository version constraint.",
+                        },
+                        {
+                            "action": "noop",
+                            "target_ids": [],
+                            "reason": "Excluded transient local machine observation.",
+                        },
+                    ]
+                }
+            raw = json.dumps(payload)
+            history = (*(str(message) for message in turn.history), turn.message, raw)
+            return GenerationResult(
+                output=ConversationReply(output=turn.check(raw), history=history, transcript=history)
+            )
+
+    async def scenario() -> None:
+        conversation = _DropTransientOnePassConversation()
+        pipeline = AtomicMemoryGenerationPipeline(
+            extractor=_MixedFixtureExtractor(),
+            reconciler=_IndependentMemoryReconciler(),
+            estimator=character_token_estimator(),
+            conversation=conversation,
+        )
+        config = BuiltinConfig(
+            database=SQLiteConfig(url=f"sqlite+aiosqlite:///{tmp_path / 'one_pass_drop.db'}"),
+            runtime=RuntimeConfig(
+                generation_concurrency=2,
+                atomic_memory_related_mode="fts",
+                atomic_memory_processing_mode="one_pass",
+            ),
+        )
+        async with open_builtin_contexts(config, candidate_pipeline=pipeline) as contexts:
+            await contexts.get(_SCOPE)
+            memory = contexts.atomic_memory.for_scope(_SCOPE)
+            await contexts.records.capture_source(_SCOPE, "content", "src-mixed-drop", _MIXED_TRANSCRIPT, {})
+            outcome = await contexts.process_memory(_SCOPE, 1)
+            assert outcome.processed
+            listed = await memory.list(limit=20)
+            assert [item.artifact.content.text for item in listed.items] == [_EXPECTED_PYTHON_FACT]
+
+    asyncio.run(scenario())
 
 
 def test_mixed_transcript_and_unfinished_step_regression_in_per_candidate_and_one_pass(tmp_path: Path) -> None:
