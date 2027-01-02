@@ -163,6 +163,7 @@ def extract_jobs(
     while pending:
         check_deadline(deadline)
         job_file.unlink(missing_ok=True)
+        # Transient parent-to-worker IPC manifest; unlinked before publish().
         write_private(
             job_file,
             json_bytes({"memory_bytes": memory_bytes, "parse_seconds": parse_seconds, "files": pending}),
@@ -177,7 +178,7 @@ def extract_jobs(
             facts["errors"] = [{"reason": reason, "line": 1}]
             destination = staging / "facts" / f"{entry['extraction_key']}.json"
             destination.unlink(missing_ok=True)
-            write_private(destination, json_bytes(facts), sync=False)
+            write_private(destination, json_bytes(facts))
             complete.add(failed)
         if not complete:
             raise CodeError("code_parser_failed")

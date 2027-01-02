@@ -120,12 +120,12 @@ def write_private(path: Path, content: bytes, *, sync: bool = True) -> None:
 
 
 def link_or_write_private(source: Path, destination: Path, content: bytes | None = None) -> None:
-    """Hardlink an immutable cache file into staging, falling back to a private copy across filesystems."""
+    """Hardlink an immutable cache file into staging, falling back to a synced private copy across filesystems."""
     try:
         os.link(source, destination)
     except OSError:
         data = content if content is not None else source.read_bytes()
-        write_private(destination, data, sync=False)
+        write_private(destination, data)
 
 
 @dataclass(frozen=True)
@@ -707,7 +707,7 @@ def _capture_file(
         if content_dir is not None:
             destination = content_dir / sha256
             if not destination.exists():
-                write_private(destination, content, sync=False)
+                write_private(destination, content)
         elif previous_sha256 is not None and previous_sha256.get(path) != sha256 and sha256 not in changed_bytes:
             changed_bytes[sha256] = content
     blob = (

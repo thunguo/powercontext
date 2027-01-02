@@ -537,3 +537,205 @@ def test_stat_reuse_boundary_respects_coarse_granularity_and_hits_old_files(
     fast_hit = capture_repository(repo_cfg, config.limits, time.monotonic() + 10, stat_reference=safe_ref)
     assert opened_targets == []
     assert fast_hit.content_identity == initial.content_identity
+
+
+def _track_fsyncs(monkeypatch: pytest.MonkeyPatch) -> tuple[list[Path], list[str]]:
+    """Record every path whose open file descriptor is fsynced, plus current.json replace events."""
+    real_open = os.open
+    real_close = os.close
+    real_fsync = os.fsync
+    real_replace = os.replace
+    open_paths: dict[int, Path] = {}
+    fsynced: list[Path] = []
+    events: list[str] = []
+
+    def tracking_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, *args, **kwargs)
+        if not kwargs.get("dir_fd") and isinstance(path, (str, os.PathLike)):
+            open_paths[fd] = Path(path)
+        return fd
+
+    def tracking_close(fd: int) -> None:
+        open_paths.pop(fd, None)
+        real_close(fd)
+
+    def tracking_fsync(fd: int) -> None:
+        real_fsync(fd)
+        tracked = open_paths.get(fd)
+        if tracked is not None:
+            fsynced.append(tracked)
+            events.append(f"fsync:{tracked.parent.name}/{tracked.name}")
+
+    def tracking_replace(src: Any, dst: Any) -> None:
+        dst_path = Path(dst)
+        if dst_path.name == "current.json":
+            events.append("replace:current.json")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fsync", tracking_fsync)
+    monkeypatch.setattr(os, "replace", tracking_replace)
+    return fsynced, events
+
+
+def test_staged_payloads_and_worker_and_fallback_copies_are_fsynced_before_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from powercontext.builtin.code import worker
+    from powercontext.builtin.code.capture import digest_bytes, link_or_write_private
+
+    repo = tmp_path / "repo"
+    _init_repo(
+        repo,
+        {
+            "pkg/a.py": "def alpha():\n    return 1\n",
+            "pkg/b.py": "from pkg.a import alpha\ndef beta():\n    return alpha()\n",
+        },
+    )
+    cache_dir = tmp_path / "cache"
+    fsynced, events = _track_fsyncs(monkeypatch)
+
+    service = CodeService(
+        CodeConfig(
+            enabled=True,
+            cache_dir=cache_dir,
+            repositories={"scope-1": CodeRepositoryConfig(root=repo)},
+        )
+    )
+    built = service.index("scope-1")
+    assert built["status"] == "ready"
+
+    manifests = list(cache_dir.glob("*/generation-*/manifest.json"))
+    assert len(manifests) == 1
+    manifest = json.loads(manifests[0].read_text(encoding="utf-8"))
+    replace_idx = events.index("replace:current.json")
+    before_replace = set(events[:replace_idx])
+
+    for record in manifest["included_files"].values():
+        assert f"fsync:source/{record['sha256']}" in before_replace
+        assert f"fsync:diagnostics/{record['extraction_key']}.json" in before_replace
+    assert any(event.endswith("/manifest.json") for event in before_replace)
+    assert any(event.endswith("/reader.lock") for event in before_replace)
+
+    # Verify worker.run() fsyncs newly extracted fact payloads in-process.
+    fsynced.clear()
+    staging = tmp_path / "worker-staging"
+    (staging / "source").mkdir(parents=True)
+    (staging / "facts").mkdir(parents=True)
+    sample = b"def gamma():\n    return 3\n"
+    sha = digest_bytes(sample)
+    (staging / "source" / sha).write_bytes(sample)
+    job_file = staging / "jobs.json"
+    job_file.write_text(
+        json.dumps({
+            "memory_bytes": 512 * 1024 * 1024,
+            "parse_seconds": 5.0,
+            "files": [{"path": "pkg/c.py", "sha256": sha, "language": "python", "extraction_key": "fact-key-c"}],
+        }),
+        encoding="utf-8",
+    )
+    worker.run(job_file)
+    assert (staging / "facts" / "fact-key-c.json") in fsynced
+
+    # Verify link_or_write_private() fsyncs when falling back to a copy across filesystems.
+    fsynced.clear()
+    src_blob = tmp_path / "src-blob"
+    dst_blob = tmp_path / "dst-blob"
+    src_blob.write_bytes(b"payload")
+    monkeypatch.setattr(os, "link", lambda _s, _d: (_ for _ in ()).throw(OSError("cross-device link")))
+    link_or_write_private(src_blob, dst_blob, b"payload")
+    assert dst_blob.read_bytes() == b"payload"
+    assert dst_blob in fsynced
+
+
+def test_incremental_sync_hardlinks_unchanged_diagnostics_and_fsyncs_only_new_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    repo = tmp_path / "repo"
+    _init_repo(
+        repo,
+        {
+            "pkg/a.py": "def helper():\n    return 1\n",
+            "pkg/b.py": "from pkg.a import helper\ndef use_helper():\n    return helper()\n",
+            "pkg/c.py": "def stay_c():\n    return 3\n",
+            "pkg/d.py": "def stay_d():\n    return 4\n",
+        },
+    )
+    cache_dir = tmp_path / "cache"
+    service = CodeService(
+        CodeConfig(
+            enabled=True,
+            cache_dir=cache_dir,
+            repositories={"scope-1": CodeRepositoryConfig(root=repo)},
+        )
+    )
+    service.index("scope-1")
+
+    pointer_file = next(cache_dir.glob("*/current.json"))
+    binding_dir = pointer_file.parent
+    gen1_dir = binding_dir / json.loads(pointer_file.read_text(encoding="utf-8"))["current"]["directory"]
+    gen1_manifest = json.loads((gen1_dir / "manifest.json").read_text(encoding="utf-8"))
+
+    # Corrupt pkg/d.py's previous diagnostics file to verify incremental sync recovers durably instead of hardlinking it.
+    d_key = gen1_manifest["included_files"]["pkg/d.py"]["extraction_key"]
+    (gen1_dir / "diagnostics" / f"{d_key}.json").write_bytes(b"corrupted")
+
+    # Rename helper -> helper2 in pkg/a.py so:
+    # - pkg/a.py has new source, facts, diagnostics;
+    # - pkg/b.py has unchanged source/facts (hardlinked) but changed diagnostics (newly written + fsynced);
+    # - pkg/c.py has unchanged source/facts/diagnostics (all hardlinked, zero payload fsyncs);
+    # - pkg/d.py has unchanged source/facts (hardlinked) and corrupted previous diagnostics (rewritten + fsynced).
+    (repo / "pkg/a.py").write_text("def helper2():\n    return 1\n", encoding="utf-8")
+
+    fsynced, events = _track_fsyncs(monkeypatch)
+    synced = service.sync("scope-1")
+    assert synced["status"] == "ready"
+    assert synced["extracted_files"] == 1
+
+    gen2_dir = binding_dir / json.loads(pointer_file.read_text(encoding="utf-8"))["current"]["directory"]
+    gen2_manifest = json.loads((gen2_dir / "manifest.json").read_text(encoding="utf-8"))
+    replace_idx = events.index("replace:current.json")
+    before_replace = set(events[:replace_idx])
+
+    def inode(path: Path) -> tuple[int, int]:
+        st = path.stat()
+        return (st.st_dev, st.st_ino)
+
+    # pkg/c.py: completely unchanged -> source, facts, and diagnostics are all hardlinked with zero payload fsyncs.
+    c_rec = gen2_manifest["included_files"]["pkg/c.py"]
+    assert inode(gen2_dir / "source" / c_rec["sha256"]) == inode(gen1_dir / "source" / c_rec["sha256"])
+    assert inode(gen2_dir / "facts" / f"{c_rec['extraction_key']}.json") == inode(
+        gen1_dir / "facts" / f"{c_rec['extraction_key']}.json"
+    )
+    assert inode(gen2_dir / "diagnostics" / f"{c_rec['extraction_key']}.json") == inode(
+        gen1_dir / "diagnostics" / f"{c_rec['extraction_key']}.json"
+    )
+    assert f"fsync:source/{c_rec['sha256']}" not in before_replace
+    assert f"fsync:diagnostics/{c_rec['extraction_key']}.json" not in before_replace
+
+    # pkg/a.py: modified -> new source and diagnostics must be fsynced before current.json switches.
+    a_rec = gen2_manifest["included_files"]["pkg/a.py"]
+    assert f"fsync:source/{a_rec['sha256']}" in before_replace
+    assert f"fsync:diagnostics/{a_rec['extraction_key']}.json" in before_replace
+
+    # pkg/b.py: unchanged source/facts hardlinked, changed diagnostics rewritten + fsynced.
+    b_rec = gen2_manifest["included_files"]["pkg/b.py"]
+    assert inode(gen2_dir / "source" / b_rec["sha256"]) == inode(gen1_dir / "source" / b_rec["sha256"])
+    assert inode(gen2_dir / "diagnostics" / f"{b_rec['extraction_key']}.json") != inode(
+        gen1_dir / "diagnostics" / f"{b_rec['extraction_key']}.json"
+    )
+    assert f"fsync:diagnostics/{b_rec['extraction_key']}.json" in before_replace
+
+    # pkg/d.py: corrupt previous diagnostics replaced durably with fresh fsynced file.
+    d_rec = gen2_manifest["included_files"]["pkg/d.py"]
+    assert (gen2_dir / "diagnostics" / f"{d_rec['extraction_key']}.json").read_bytes() == b'{"items":[]}'
+    assert inode(gen2_dir / "diagnostics" / f"{d_rec['extraction_key']}.json") != inode(
+        gen1_dir / "diagnostics" / f"{d_rec['extraction_key']}.json"
+    )
+    assert f"fsync:diagnostics/{d_rec['extraction_key']}.json" in before_replace
+    assert fsynced  # sanity check tracker recorded real descriptors

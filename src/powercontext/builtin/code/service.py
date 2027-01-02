@@ -188,11 +188,7 @@ class CodeService:
                 with stage("store"):
                     publication = cache.begin_publication(staging, deadline)
                     storage = self.store.create(staging, nodes, edges, deadline, generation_id=publication)
-                for path, issues in diagnostics.items():
-                    key = entries[path]["extraction_key"]
-                    content = json_bytes({"items": issues})
-                    write_private(staging / "diagnostics" / f"{key}.json", content, sync=False)
-                    entries[path]["diagnostics_sha256"] = digest_bytes(content)
+                self._materialize_diagnostics(staging, entries, diagnostics, previous if can_reuse else None)
                 with stage("verify"):
                     after = capture_repository(
                         repository,
@@ -266,7 +262,7 @@ class CodeService:
                 check_deadline(deadline)
                 destination = source_dir / item.sha256
                 if item.sha256 in captured.changed_bytes:
-                    write_private(destination, captured.changed_bytes[item.sha256], sync=False)
+                    write_private(destination, captured.changed_bytes[item.sha256])
                 elif item.sha256 in previous_hashes:
                     source_file = previous_source_dir / item.sha256
                     try:
@@ -283,7 +279,7 @@ class CodeService:
                         live, _, _, _ = _read_relative(root_fd, item.path, limits.max_file_bytes, deadline)
                         if live is None or digest_bytes(live) != item.sha256:
                             raise CodeError("workspace_busy", status=409)
-                        write_private(destination, live, sync=False)
+                        write_private(destination, live)
                 else:
                     raise CodeError("index_integrity_failed")
                 written.add(item.sha256)
@@ -442,6 +438,48 @@ class CodeService:
             return None
         link_or_write_private(source_file, staging / "facts" / f"{key}.json", content)
         return expected_sha, parsed
+
+    @classmethod
+    def _materialize_diagnostics(
+        cls,
+        staging: Path,
+        entries: dict[str, dict[str, Any]],
+        diagnostics: dict[str, list[dict[str, Any]]],
+        previous: Generation | None,
+    ) -> None:
+        previous_files = previous.manifest["included_files"] if previous is not None else None
+        for path, issues in diagnostics.items():
+            key = entries[path]["extraction_key"]
+            content = json_bytes({"items": issues})
+            content_sha = digest_bytes(content)
+            destination = staging / "diagnostics" / f"{key}.json"
+            old = previous_files.get(path) if previous_files is not None else None
+            if not cls._reuse_diagnostics(previous, old, key, content_sha, content, destination):
+                write_private(destination, content)
+            entries[path]["diagnostics_sha256"] = content_sha
+
+    @staticmethod
+    def _reuse_diagnostics(
+        previous: Generation | None,
+        old: dict[str, Any] | None,
+        key: str,
+        content_sha: str,
+        content: bytes,
+        destination: Path,
+    ) -> bool:
+        if previous is None or old is None:
+            return False
+        if old.get("extraction_key") != key or old.get("diagnostics_sha256") != content_sha:
+            return False
+        source_file = previous.directory / "diagnostics" / f"{key}.json"
+        try:
+            existing = read_private(source_file, maximum=len(content))
+        except CodeError:
+            return False
+        if existing != content:
+            return False
+        link_or_write_private(source_file, destination, content)
+        return True
 
     def _extract_jobs(self, staging: Path, jobs: list[dict[str, Any]], deadline: float) -> None:
         extract_jobs(
