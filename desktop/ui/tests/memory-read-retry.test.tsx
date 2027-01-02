@@ -39,6 +39,7 @@ import type {
   AtomicMemoryDetail,
   DesktopState,
   MemorySearchResponse,
+  WriteOutcome,
 } from "../src/generated/ipc";
 import { desktopApi } from "../src/shared/ipc";
 import { pasteInto } from "./paste";
@@ -1249,4 +1250,456 @@ test("renders localized Chinese retry and missing-revision labels", async () => 
     panel.getByText("无法找到所选的精确版本，系统不会自动替换为其他版本。"),
   ).toBeTruthy();
   expect(panel.queryByRole("button", { name: "重试" })).toBeNull();
+});
+
+test("keeps keyboard-accessible Retry available after a second consecutive authentication_unavailable failure on search and exact-revision detail reads", async () => {
+  const state = buildConnectedState();
+  const rev3: ArtifactReference = {
+    family: "atomic-memory",
+    artifact_id: "mem-auth-temp",
+    revision: 3,
+  };
+  const searchSpy = vi
+    .spyOn(desktopApi, "search")
+    .mockRejectedValueOnce({
+      code: "timeout",
+      requestId: null,
+      dispatched: true,
+    })
+    .mockRejectedValueOnce({
+      code: "authentication_unavailable",
+      requestId: null,
+      dispatched: true,
+    })
+    .mockResolvedValueOnce({
+      hits: [
+        {
+          artifact: rev3,
+          text: "Recovered auth-temp preview",
+          score: 1,
+          matched_by: ["fts"],
+        },
+      ],
+    });
+  const detailSpy = vi
+    .spyOn(desktopApi, "atomicEntry")
+    .mockRejectedValueOnce({
+      code: "timeout",
+      requestId: null,
+      dispatched: true,
+    })
+    .mockRejectedValueOnce({
+      code: "authentication_unavailable",
+      requestId: null,
+      dispatched: true,
+    })
+    .mockResolvedValueOnce({
+      artifact: rev3,
+      kind: "note",
+      text: "Exact revision 3 recovered after auth outage",
+      source_refs: [],
+    });
+  const stateSpy = vi.spyOn(desktopApi, "atomicMemoryState");
+
+  const user = userEvent.setup();
+  render(
+    <TooltipProvider>
+      <MemoryWorkspace state={state} language="en" />
+    </TooltipProvider>,
+  );
+
+  const searchInput = screen.getByRole<HTMLInputElement>("textbox", {
+    name: "Search memories",
+  });
+  await pasteInto(user, searchInput, "auth-temp");
+  expect(await screen.findByText("The request timed out.")).toBeTruthy();
+
+  const searchRetry = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Retry",
+  });
+  await user.click(searchRetry);
+  expect(
+    await screen.findByText(
+      "Authentication is temporarily unavailable. No anonymous retry was attempted.",
+    ),
+  ).toBeTruthy();
+  expect(searchInput.value).toBe("auth-temp");
+
+  const searchRetryAfterAuth = screen.getByRole<HTMLButtonElement>("button", {
+    name: "Retry",
+  });
+  expect(searchRetryAfterAuth.disabled).toBe(false);
+  expect(document.activeElement).toBe(searchRetryAfterAuth);
+  await user.keyboard("{Enter}");
+
+  const row = await screen.findByRole("button", {
+    name: /Recovered\s*auth-temp\s*preview/,
+  });
+  expect(searchSpy).toHaveBeenCalledTimes(3);
+  expect(searchSpy).toHaveBeenLastCalledWith(1, "auth-temp");
+
+  await user.click(row);
+  const panel = within(
+    await screen.findByRole("complementary", { name: "Memory details" }),
+  );
+  expect(await panel.findByText("The request timed out.")).toBeTruthy();
+
+  await user.click(panel.getByRole("button", { name: "Retry" }));
+  expect(
+    await panel.findByText(
+      "Authentication is temporarily unavailable. No anonymous retry was attempted.",
+    ),
+  ).toBeTruthy();
+
+  const detailRetryAfterAuth = panel.getByRole<HTMLButtonElement>("button", {
+    name: "Retry",
+  });
+  expect(detailRetryAfterAuth.disabled).toBe(false);
+  expect(document.activeElement).toBe(detailRetryAfterAuth);
+  await user.keyboard("{Enter}");
+
+  expect(
+    await panel.findByText("Exact revision 3 recovered after auth outage"),
+  ).toBeTruthy();
+  expect(detailSpy).toHaveBeenCalledTimes(3);
+  expect(detailSpy).toHaveBeenLastCalledWith(1, rev3);
+  expect(stateSpy).not.toHaveBeenCalled();
+});
+
+test("blocks starting a conflicting detail retry while a search refresh is scheduled or in flight", async () => {
+  vi.useFakeTimers();
+  const state = buildConnectedState();
+  const rowARef: ArtifactReference = {
+    family: "atomic-memory",
+    artifact_id: "mem-a",
+    revision: 1,
+  };
+  const rowBRef: ArtifactReference = {
+    family: "atomic-memory",
+    artifact_id: "mem-b",
+    revision: 3,
+  };
+  const pendingForget = deferred<WriteOutcome>();
+  const pendingRefresh = deferred<MemorySearchResponse>();
+
+  const searchSpy = vi
+    .spyOn(desktopApi, "search")
+    .mockResolvedValueOnce({
+      hits: [
+        {
+          artifact: rowARef,
+          text: "Alpha release note",
+          score: 1,
+          matched_by: ["fts"],
+        },
+        {
+          artifact: rowBRef,
+          text: "Beta release note",
+          score: 0.9,
+          matched_by: ["fts"],
+        },
+      ],
+    })
+    .mockReturnValueOnce(pendingRefresh.promise);
+
+  const detailSpy = vi
+    .spyOn(desktopApi, "atomicEntry")
+    .mockResolvedValueOnce({
+      artifact: rowARef,
+      kind: "note",
+      text: "Alpha detail body",
+      source_refs: [],
+    })
+    .mockRejectedValueOnce({
+      code: "timeout",
+      requestId: null,
+      dispatched: true,
+    })
+    .mockResolvedValueOnce({
+      artifact: rowBRef,
+      kind: "note",
+      text: "Beta exact revision 3 body",
+      source_refs: [],
+    });
+
+  vi.spyOn(desktopApi, "atomicMemoryState").mockResolvedValueOnce({
+    artifact: rowARef,
+    state: "active",
+    state_version: 1,
+    merged_into_id: null,
+  });
+  const forgetSpy = vi
+    .spyOn(desktopApi, "forgetAtomicMemory")
+    .mockReturnValueOnce(pendingForget.promise);
+
+  render(
+    <TooltipProvider>
+      <MemoryWorkspace state={state} language="en" />
+    </TooltipProvider>,
+  );
+
+  const input = screen.getByRole("textbox", { name: "Search memories" });
+  fireEvent.change(input, { target: { value: "release" } });
+  await act(() => vi.advanceTimersByTimeAsync(250));
+
+  // Open Row A and start forgetting it.
+  fireEvent.click(
+    screen.getByRole("button", { name: /Alpha\s*release\s*note/ }),
+  );
+  await act(async () => {});
+  const panel = within(
+    screen.getByRole("complementary", { name: "Memory details" }),
+  );
+  fireEvent.click(panel.getByRole("button", { name: "Forget" }));
+  fireEvent.click(
+    within(screen.getByRole("alertdialog")).getByRole("button", {
+      name: "Forget memory",
+    }),
+  );
+  await act(async () => {});
+  expect(forgetSpy).toHaveBeenCalledTimes(1);
+
+  // Switch to Row B while Forget is pending; Row B detail fails with timeout.
+  fireEvent.click(
+    screen.getByRole("button", { name: /Beta\s*release\s*note/ }),
+  );
+  await act(async () => {});
+  expect(panel.getByText("The request timed out.")).toBeTruthy();
+
+  // Forget completes -> schedules a search refresh.
+  await act(async () =>
+    pendingForget.resolve({
+      record: {
+        operationId: "forget-a",
+        context: {
+          connectionId: "connection-a",
+          endpoint: "connection-a",
+          serverId: "server-a",
+          principal: null,
+          generation: 1,
+          scopeId: "scope-a",
+        },
+        status: "succeeded",
+        references: [rowARef],
+        error: null,
+      },
+      result: {
+        changed: true,
+        records: [
+          {
+            artifact: rowARef,
+            kind: "note",
+            text: "Alpha release note",
+            state: "forgotten",
+            state_version: 2,
+            merged_into_id: null,
+          },
+        ],
+      },
+    }),
+  );
+
+  // While the refresh is scheduled (debouncing), detail Retry is blocked.
+  const retryWhileScheduled = panel.getByRole<HTMLButtonElement>("button", {
+    name: "Retry",
+  });
+  expect(retryWhileScheduled.disabled).toBe(true);
+  fireEvent.click(retryWhileScheduled);
+  expect(detailSpy).toHaveBeenCalledTimes(2);
+
+  // Once debounce fires and search refresh is in flight, detail Retry remains blocked.
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(searchSpy).toHaveBeenCalledTimes(2);
+  expect(retryWhileScheduled.disabled).toBe(true);
+  fireEvent.click(retryWhileScheduled);
+  expect(detailSpy).toHaveBeenCalledTimes(2);
+
+  // After refresh finishes with Row B still present, detail Retry unlocks and succeeds.
+  await act(async () =>
+    pendingRefresh.resolve({
+      hits: [
+        {
+          artifact: rowBRef,
+          text: "Beta release note",
+          score: 0.9,
+          matched_by: ["fts"],
+        },
+      ],
+    }),
+  );
+  const retryAfterRefresh = panel.getByRole<HTMLButtonElement>("button", {
+    name: "Retry",
+  });
+  expect(retryAfterRefresh.disabled).toBe(false);
+  fireEvent.click(retryAfterRefresh);
+  await act(async () => {});
+
+  expect(detailSpy).toHaveBeenCalledTimes(3);
+  expect(detailSpy).toHaveBeenLastCalledWith(1, rowBRef);
+  expect(panel.getByText("Beta exact revision 3 body")).toBeTruthy();
+});
+
+test("lets an already-running detail retry complete cleanly before a pending search refresh proceeds", async () => {
+  vi.useFakeTimers();
+  const state = buildConnectedState();
+  const rowARef: ArtifactReference = {
+    family: "atomic-memory",
+    artifact_id: "mem-a",
+    revision: 1,
+  };
+  const rowBRef: ArtifactReference = {
+    family: "atomic-memory",
+    artifact_id: "mem-b",
+    revision: 3,
+  };
+  const pendingForget = deferred<WriteOutcome>();
+  const pendingDetailRetry = deferred<AtomicMemoryDetail>();
+  const pendingRefresh = deferred<MemorySearchResponse>();
+
+  const searchSpy = vi
+    .spyOn(desktopApi, "search")
+    .mockResolvedValueOnce({
+      hits: [
+        {
+          artifact: rowARef,
+          text: "Alpha release note",
+          score: 1,
+          matched_by: ["fts"],
+        },
+        {
+          artifact: rowBRef,
+          text: "Beta release note",
+          score: 0.9,
+          matched_by: ["fts"],
+        },
+      ],
+    })
+    .mockReturnValueOnce(pendingRefresh.promise);
+
+  const detailSpy = vi
+    .spyOn(desktopApi, "atomicEntry")
+    .mockResolvedValueOnce({
+      artifact: rowARef,
+      kind: "note",
+      text: "Alpha detail body",
+      source_refs: [],
+    })
+    .mockRejectedValueOnce({
+      code: "timeout",
+      requestId: null,
+      dispatched: true,
+    })
+    .mockReturnValueOnce(pendingDetailRetry.promise);
+
+  vi.spyOn(desktopApi, "atomicMemoryState").mockResolvedValueOnce({
+    artifact: rowARef,
+    state: "active",
+    state_version: 1,
+    merged_into_id: null,
+  });
+  vi.spyOn(desktopApi, "forgetAtomicMemory").mockReturnValueOnce(
+    pendingForget.promise,
+  );
+
+  render(
+    <TooltipProvider>
+      <MemoryWorkspace state={state} language="en" />
+    </TooltipProvider>,
+  );
+
+  const input = screen.getByRole("textbox", { name: "Search memories" });
+  fireEvent.change(input, { target: { value: "release" } });
+  await act(() => vi.advanceTimersByTimeAsync(250));
+
+  fireEvent.click(
+    screen.getByRole("button", { name: /Alpha\s*release\s*note/ }),
+  );
+  await act(async () => {});
+  const panel = within(
+    screen.getByRole("complementary", { name: "Memory details" }),
+  );
+  fireEvent.click(panel.getByRole("button", { name: "Forget" }));
+  fireEvent.click(
+    within(screen.getByRole("alertdialog")).getByRole("button", {
+      name: "Forget memory",
+    }),
+  );
+  await act(async () => {});
+
+  // Switch to Row B (fails), then immediately start Row B detail retry.
+  fireEvent.click(
+    screen.getByRole("button", { name: /Beta\s*release\s*note/ }),
+  );
+  await act(async () => {});
+  fireEvent.click(panel.getByRole("button", { name: "Retry" }));
+  expect(detailSpy).toHaveBeenCalledTimes(3);
+  expect(
+    panel.getByRole<HTMLButtonElement>("button", { name: "Retrying…" })
+      .disabled,
+  ).toBe(true);
+
+  // Forget finishes while Row B detail retry is still in flight.
+  await act(async () =>
+    pendingForget.resolve({
+      record: {
+        operationId: "forget-a",
+        context: {
+          connectionId: "connection-a",
+          endpoint: "connection-a",
+          serverId: "server-a",
+          principal: null,
+          generation: 1,
+          scopeId: "scope-a",
+        },
+        status: "succeeded",
+        references: [rowARef],
+        error: null,
+      },
+      result: {
+        changed: true,
+        records: [
+          {
+            artifact: rowARef,
+            kind: "note",
+            text: "Alpha release note",
+            state: "forgotten",
+            state_version: 2,
+            merged_into_id: null,
+          },
+        ],
+      },
+    }),
+  );
+
+  // Search refresh waits until the running detail retry settles.
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  expect(searchSpy).toHaveBeenCalledTimes(1);
+
+  // Complete Row B's detail retry cleanly.
+  await act(async () =>
+    pendingDetailRetry.resolve({
+      artifact: rowBRef,
+      kind: "note",
+      text: "Beta exact revision 3 body",
+      source_refs: [],
+    }),
+  );
+  expect(panel.getByText("Beta exact revision 3 body")).toBeTruthy();
+
+  // Now the deferred search refresh proceeds cleanly.
+  await act(() => vi.advanceTimersByTimeAsync(250));
+  expect(searchSpy).toHaveBeenCalledTimes(2);
+  await act(async () =>
+    pendingRefresh.resolve({
+      hits: [
+        {
+          artifact: rowBRef,
+          text: "Beta release note",
+          score: 0.9,
+          matched_by: ["fts"],
+        },
+      ],
+    }),
+  );
+  expect(panel.getByText("Beta exact revision 3 body")).toBeTruthy();
 });
