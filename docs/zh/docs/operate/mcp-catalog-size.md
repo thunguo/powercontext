@@ -94,7 +94,7 @@ powercontext mcp-catalog-report tools-list.json \
 | 可选工具 | 工具数量和体积完全根据 `result.tools` 中实际存在的定义计算，导出包含可选工具时自动计入。 |
 | 空目录 | `result.tools: []` 为合法输入，统计为 `0` 个工具、`2` 个 UTF-8 字节（`[]`）。 |
 | Unicode 处理 | 非 ASCII 工具名和描述不做 `\uXXXX` 转义，按实际 UTF-8 字节数精确计量；无论重定向输出流的默认编码为何，文本与 JSON 模式均以完整 UTF-8 输出。 |
-| 拒绝无效输入 | 遇到文件不可读、非法 JSON、非标准 JSON 常量（`NaN`/`Infinity`）、JSON-RPC 错误响应、缺失或非法的 `result.tools`、缺少非空字符串 `name` 或 JSON 对象 `inputSchema` 的工具定义、重复工具名，或未完成分页的响应（非空 `result.nextCursor`）时，以退出码 `2` 返回明确错误信息。 |
+| 拒绝无效输入 | 遇到文件不可读、非法 JSON、非标准 JSON 常量（`NaN`/`Infinity`）、JSON-RPC 错误响应、缺失或非法的 `result` / `result.tools` / `result._meta`、未完成分页的响应（非空字符串 `result.nextCursor`）或非字符串 `result.nextCursor`、重复工具名、缺少非空字符串 `name` 或 JSON 对象 `inputSchema`（或 `inputSchema.type` 不为 `"object"`）的工具定义，以及非空但类型错误的可选 MCP `Tool` 字段（非字符串 `description` 或 `title`、非对象 `outputSchema` 或 `outputSchema.type` 不为 `"object"`、非对象 `annotations` 或非法的 `ToolAnnotations` 字段类型：非字符串 `title`、非布尔 `readOnlyHint`/`destructiveHint`/`idempotentHint`/`openWorldHint`、非法 `icons`、非法 `execution.taskSupport` 或非对象 `_meta`）时，以退出码 `2` 返回精确到字段路径且不泄露字段内容的错误信息。 |
 
 ## Token 估算说明
 

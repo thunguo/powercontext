@@ -22,7 +22,9 @@ import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, NoReturn, TextIO, cast
+from typing import Any, Literal, NoReturn, TextIO
+
+from powercontext._mcp_catalog_schema import McpCatalogSchemaError, validate_mcp_tools_payload
 
 DEFAULT_TOP_N = 10
 BYTES_PER_ESTIMATED_TOKEN = 4
@@ -39,6 +41,10 @@ class McpCatalogReportError(ValueError):
     """Actionable validation or input error raised during offline catalog reporting."""
 
     @classmethod
+    def from_schema_error(cls, error: McpCatalogSchemaError) -> McpCatalogReportError:
+        return cls(str(error))
+
+    @classmethod
     def unreadable_file(cls, path: Path, reason: str) -> McpCatalogReportError:
         return cls(f"Cannot read MCP catalog export '{path}': {reason}.")
 
@@ -52,48 +58,6 @@ class McpCatalogReportError(ValueError):
     @classmethod
     def nonstandard_json_constant(cls, token: str) -> McpCatalogReportError:
         return cls(f"Non-standard JSON constant {token!r} is not allowed in an MCP tools/list export.")
-
-    @classmethod
-    def invalid_top_level(cls) -> McpCatalogReportError:
-        return cls("Expected a JSON object representing a complete MCP tools/list response containing result.tools.")
-
-    @classmethod
-    def jsonrpc_error_response(cls) -> McpCatalogReportError:
-        return cls("Input is a JSON-RPC error response rather than a complete MCP tools/list result.tools payload.")
-
-    @classmethod
-    def missing_or_invalid_result(cls) -> McpCatalogReportError:
-        return cls("Missing or invalid 'result' object. Expected a complete MCP tools/list response with result.tools.")
-
-    @classmethod
-    def incomplete_pagination(cls) -> McpCatalogReportError:
-        return cls(
-            "Input is an incomplete paginated tools/list response (result.nextCursor is set). "
-            "Fetch and merge all pages into a single complete result.tools array before running this report."
-        )
-
-    @classmethod
-    def missing_or_invalid_tools(cls) -> McpCatalogReportError:
-        return cls("Missing or invalid 'result.tools' array. Expected a JSON array of MCP tool definitions.")
-
-    @classmethod
-    def invalid_tool_entry(cls, index: int) -> McpCatalogReportError:
-        return cls(f"Tool definition at result.tools[{index}] must be a JSON object.")
-
-    @classmethod
-    def invalid_tool_name(cls, index: int) -> McpCatalogReportError:
-        return cls(f"Tool definition at result.tools[{index}] must define a non-empty string 'name'.")
-
-    @classmethod
-    def invalid_tool_input_schema(cls, index: int) -> McpCatalogReportError:
-        return cls(f"Tool definition at result.tools[{index}] must define a JSON object 'inputSchema'.")
-
-    @classmethod
-    def duplicate_tool_names(cls, duplicates: Sequence[str]) -> McpCatalogReportError:
-        joined = ", ".join(duplicates)
-        return cls(
-            f"Duplicate tool name(s) in result.tools: {joined}. Provide a deduplicated complete tools/list export."
-        )
 
     @classmethod
     def invalid_exclude_name(cls) -> McpCatalogReportError:
@@ -223,45 +187,27 @@ def load_mcp_catalog_payload(path: Path | str) -> object:
         raise McpCatalogReportError.malformed_json(error.lineno, error.colno) from None
 
 
-def _extract_raw_tools_list(payload: object) -> list[object]:
-    if not isinstance(payload, dict):
-        raise McpCatalogReportError.invalid_top_level()
-    if payload.get("error") is not None:
-        raise McpCatalogReportError.jsonrpc_error_response()
-    result = payload.get("result")
-    if not isinstance(result, dict):
-        raise McpCatalogReportError.missing_or_invalid_result()
-    next_cursor = result.get("nextCursor")
-    if next_cursor is not None and next_cursor != "":
-        raise McpCatalogReportError.incomplete_pagination()
-    tools_value = result.get("tools")
-    if not isinstance(tools_value, list):
-        raise McpCatalogReportError.missing_or_invalid_tools()
-    return cast("list[object]", tools_value)
+def _measure_catalog_summary(tools: Sequence[dict[str, Any]]) -> CatalogSummary:
+    total_bytes = compact_json_bytes(tools)
+    return CatalogSummary(
+        total_tools=len(tools),
+        total_utf8_bytes=total_bytes,
+        estimated_tokens=estimate_tokens(total_bytes),
+    )
 
 
-def _extract_validated_tools(payload: object) -> list[dict[str, Any]]:
-    tools_value = _extract_raw_tools_list(payload)
-    validated: list[dict[str, Any]] = []
-    seen_names: set[str] = set()
-    duplicate_names: set[str] = set()
-    for index, entry in enumerate(tools_value):
-        if not isinstance(entry, dict):
-            raise McpCatalogReportError.invalid_tool_entry(index)
-        tool_dict = cast("dict[str, Any]", entry)
-        name = tool_dict.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise McpCatalogReportError.invalid_tool_name(index)
-        if not isinstance(tool_dict.get("inputSchema"), dict):
-            raise McpCatalogReportError.invalid_tool_input_schema(index)
-        if name in seen_names:
-            duplicate_names.add(name)
-        seen_names.add(name)
-        validated.append(tool_dict)
-
-    if duplicate_names:
-        raise McpCatalogReportError.duplicate_tool_names(sorted(duplicate_names))
-    return validated
+def _rank_largest_tools(tools: Sequence[dict[str, Any]], *, top_n: int) -> tuple[ToolSizeEntry, ...]:
+    measured_tools = [
+        ToolSizeEntry(
+            name=tool["name"],
+            utf8_bytes=tool_bytes,
+            estimated_tokens=estimate_tokens(tool_bytes),
+        )
+        for tool in tools
+        for tool_bytes in (compact_json_bytes(tool),)
+    ]
+    measured_tools.sort(key=lambda entry: (-entry.utf8_bytes, entry.name))
+    return tuple(measured_tools[:top_n])
 
 
 def _build_exclusion_preview(
@@ -285,12 +231,7 @@ def _build_exclusion_preview(
     retained_tools_defs = [tool for tool in tools if tool["name"] not in removed_set]
     retained = tuple(sorted(tool["name"] for tool in retained_tools_defs))
 
-    after_bytes = compact_json_bytes(retained_tools_defs)
-    after = CatalogSummary(
-        total_tools=len(retained_tools_defs),
-        total_utf8_bytes=after_bytes,
-        estimated_tokens=estimate_tokens(after_bytes),
-    )
+    after = _measure_catalog_summary(retained_tools_defs)
     saved_bytes = before.total_utf8_bytes - after.total_utf8_bytes
     reduction_percent = (
         round((saved_bytes / before.total_utf8_bytes) * 100.0, 2) if before.total_utf8_bytes > 0 else 0.0
@@ -320,26 +261,13 @@ def analyze_mcp_catalog(
     if isinstance(top_n, bool) or top_n < 0:
         raise McpCatalogReportError.invalid_top_n()
 
-    tools = _extract_validated_tools(payload)
-    total_bytes = compact_json_bytes(tools)
-    summary = CatalogSummary(
-        total_tools=len(tools),
-        total_utf8_bytes=total_bytes,
-        estimated_tokens=estimate_tokens(total_bytes),
-    )
+    try:
+        tools = validate_mcp_tools_payload(payload)
+    except McpCatalogSchemaError as error:
+        raise McpCatalogReportError.from_schema_error(error) from None
 
-    measured_tools = [
-        ToolSizeEntry(
-            name=tool["name"],
-            utf8_bytes=tool_bytes,
-            estimated_tokens=estimate_tokens(tool_bytes),
-        )
-        for tool in tools
-        for tool_bytes in (compact_json_bytes(tool),)
-    ]
-    measured_tools.sort(key=lambda entry: (-entry.utf8_bytes, entry.name))
-    largest_tools = tuple(measured_tools[:top_n])
-
+    summary = _measure_catalog_summary(tools)
+    largest_tools = _rank_largest_tools(tools, top_n=top_n)
     preview = _build_exclusion_preview(tools, summary, exclude) if exclude else None
     return McpCatalogReport(
         catalog=summary,

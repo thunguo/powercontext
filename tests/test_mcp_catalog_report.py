@@ -29,10 +29,18 @@ from typing import Any
 
 import pytest
 from fastmcp import Client
+from mcp import types as mcp_types
 from mcp_catalog import _main as export_catalog_main
 from mcp_catalog import export_tools_list_response, server_mcp_tools
 from typer.testing import CliRunner
 
+from powercontext._mcp_catalog_schema import (
+    RESULT_OPTIONAL_RULES,
+    TOOL_ANNOTATION_RULES,
+    TOOL_EXECUTION_RULES,
+    TOOL_FIELD_RULES,
+    TOOL_ICON_RULES,
+)
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
 from powercontext.cli.app import create_cli
 from powercontext.mcp_catalog_report import (
@@ -227,6 +235,87 @@ def test_empty_catalog_and_null_or_empty_next_cursor_are_accepted() -> None:
         assert report.preview.unknown_exclusions == ("ghost",)
 
 
+def test_valid_complete_export_with_all_mcp_tool_fields_and_null_optionals() -> None:
+    payload: dict[str, Any] = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "nextCursor": None,
+            "_meta": {"serverVersion": "1.6.5"},
+            "tools": [
+                {
+                    "name": "full_mcp_tool",
+                    "title": "Full MCP Tool",
+                    "description": "Exercises every MCP Tool field.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
+                    "outputSchema": {
+                        "type": "object",
+                        "properties": {"count": {"type": "integer"}},
+                    },
+                    "annotations": {
+                        "title": "Search Memory",
+                        "readOnlyHint": True,
+                        "destructiveHint": False,
+                        "idempotentHint": True,
+                        "openWorldHint": False,
+                        "vendorExtension": "preserved",
+                    },
+                    "icons": [
+                        {
+                            "src": "https://example.com/icon.png",
+                            "mimeType": "image/png",
+                            "sizes": ["48x48", "96x96"],
+                        }
+                    ],
+                    "execution": {"taskSupport": "optional"},
+                    "_meta": {"category": "search"},
+                    "x-vendor": {"kept": True},
+                },
+                {
+                    "name": "minimal_nullable_tool",
+                    "title": None,
+                    "description": None,
+                    "inputSchema": {},
+                    "outputSchema": None,
+                    "annotations": {
+                        "title": None,
+                        "readOnlyHint": None,
+                        "destructiveHint": None,
+                        "idempotentHint": None,
+                        "openWorldHint": None,
+                    },
+                    "icons": None,
+                    "execution": None,
+                    "_meta": None,
+                },
+            ],
+        },
+    }
+
+    # Verify the same payload satisfies the installed MCP SDK schema contract.
+    validated = mcp_types.ListToolsResult.model_validate(payload["result"])
+    assert len(validated.tools) == 2
+
+    report = analyze_mcp_catalog(payload)
+    assert report.catalog.total_tools == 2
+    assert report.catalog.total_utf8_bytes == _compact_utf8_len(payload["result"]["tools"])
+    assert [entry.name for entry in report.largest_tools] == ["full_mcp_tool", "minimal_nullable_tool"]
+
+
+def test_schema_rule_tables_align_with_installed_mcp_sdk_models() -> None:
+    def model_wire_fields(model_cls: type[Any]) -> set[str]:
+        return {field.alias or name for name, field in model_cls.model_fields.items()}
+
+    assert {rule.name for rule in TOOL_FIELD_RULES} == model_wire_fields(mcp_types.Tool)
+    assert {rule.name for rule in TOOL_ANNOTATION_RULES} == model_wire_fields(mcp_types.ToolAnnotations)
+    assert {rule.name for rule in TOOL_ICON_RULES} == model_wire_fields(mcp_types.Icon)
+    assert {rule.name for rule in TOOL_EXECUTION_RULES} == model_wire_fields(mcp_types.ToolExecution)
+    assert {rule.name for rule in RESULT_OPTIONAL_RULES} == (model_wire_fields(mcp_types.ListToolsResult) - {"tools"})
+
+
 @pytest.mark.parametrize(
     ("raw_content", "expected_fragment"),
     [
@@ -238,32 +327,48 @@ def test_empty_catalog_and_null_or_empty_next_cursor_are_accepted() -> None:
         ('{"jsonrpc": "2.0", "id": 1, "result": {}}', "Missing or invalid 'result.tools'"),
         ('{"jsonrpc": "2.0", "id": 1, "result": {"tools": "nope"}}', "Missing or invalid 'result.tools'"),
         (
-            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "nextCursor": "page-2"}}',
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "_meta": "SECRET_META_VAL"}}',
+            "Invalid field 'result._meta': expected a JSON object.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "nextCursor": "SECRET_CURSOR_PAGE_2"}}',
+            "incomplete paginated",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "nextCursor": "   "}}',
             "incomplete paginated",
         ),
         (
             '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "nextCursor": 123}}',
-            "incomplete paginated",
+            "Invalid field 'result.nextCursor': expected a string or null.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "nextCursor": false}}',
+            "Invalid field 'result.nextCursor': expected a string or null.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [], "nextCursor": {"token": "SECRET_CURSOR"}}}',
+            "Invalid field 'result.nextCursor': expected a string or null.",
         ),
         (
             '{"jsonrpc": "2.0", "id": 1, "result": {"tools": ["not-an-object"]}}',
-            "result.tools[0]",
+            "Invalid field 'result.tools[0]': expected a JSON object.",
         ),
         (
             '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"description": "missing name"}]}}',
-            "non-empty string 'name'",
+            "Missing required field 'result.tools[0].name': expected a non-empty string.",
         ),
         (
-            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "   "}]}}',
-            "non-empty string 'name'",
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "   ", "inputSchema": {"type": "object"}}]}}',
+            "Invalid field 'result.tools[0].name': expected a non-empty string.",
         ),
         (
             '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "lookup"}]}}',
-            "result.tools[0] must define a JSON object 'inputSchema'",
+            "Missing required field 'result.tools[0].inputSchema': expected a JSON object.",
         ),
         (
             '{"result": {"tools": [{"name": "lookup", "inputSchema": null}]}}',
-            "result.tools[0] must define a JSON object 'inputSchema'",
+            "Invalid field 'result.tools[0].inputSchema': expected a JSON object.",
         ),
         (
             (
@@ -272,19 +377,91 @@ def test_empty_catalog_and_null_or_empty_next_cursor_are_accepted() -> None:
                 '{"name": "bad_list", "inputSchema": ["SECRET_SCHEMA_VALUE"]}'
                 "]}}"
             ),
-            "result.tools[1] must define a JSON object 'inputSchema'",
+            "Invalid field 'result.tools[1].inputSchema': expected a JSON object.",
         ),
         (
-            (
-                '{"jsonrpc": "2.0", "id": 1, "result": {"tools": ['
-                '{"name": "bad_str", "inputSchema": "SECRET_SCHEMA_VALUE"}'
-                "]}}"
-            ),
-            "result.tools[0] must define a JSON object 'inputSchema'",
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_str", "inputSchema": "SECRET_SCHEMA_VALUE"}]}}',
+            "Invalid field 'result.tools[0].inputSchema': expected a JSON object.",
         ),
         (
-            ('{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_int", "inputSchema": 42}]}}'),
-            "result.tools[0] must define a JSON object 'inputSchema'",
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_int", "inputSchema": 42}]}}',
+            "Invalid field 'result.tools[0].inputSchema': expected a JSON object.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_type", "inputSchema": {"type": "string"}}]}}',
+            "Invalid field 'result.tools[0].inputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_desc", "description": 123, "inputSchema": {"type": "object"}}]}}',
+            "Invalid field 'result.tools[0].description': expected a string.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_desc_bool", "description": true, "inputSchema": {"type": "object"}}]}}',
+            "Invalid field 'result.tools[0].description': expected a string.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_desc_obj", "description": {"text": "SECRET_DESC"}, "inputSchema": {"type": "object"}}]}}',
+            "Invalid field 'result.tools[0].description': expected a string.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_title", "title": 99, "inputSchema": {"type": "object"}}]}}',
+            "Invalid field 'result.tools[0].title': expected a string.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_out", "inputSchema": {"type": "object"}, "outputSchema": ["SECRET_OUT"]}]}}',
+            "Invalid field 'result.tools[0].outputSchema': expected a JSON object.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_out_type", "inputSchema": {"type": "object"}, "outputSchema": {"type": "array"}}]}}',
+            "Invalid field 'result.tools[0].outputSchema.type': expected the string 'object'.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_ann", "inputSchema": {"type": "object"}, "annotations": "SECRET_ANN"}]}}',
+            "Invalid field 'result.tools[0].annotations': expected a JSON object.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_ann_title", "inputSchema": {"type": "object"}, "annotations": {"title": 7}}]}}',
+            "Invalid field 'result.tools[0].annotations.title': expected a string.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_ann_ro_int", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": 1}}]}}',
+            "Invalid field 'result.tools[0].annotations.readOnlyHint': expected a boolean.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_ann_ro_str", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": "true"}}]}}',
+            "Invalid field 'result.tools[0].annotations.readOnlyHint': expected a boolean.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_ann_destr", "inputSchema": {"type": "object"}, "annotations": {"destructiveHint": 0}}]}}',
+            "Invalid field 'result.tools[0].annotations.destructiveHint': expected a boolean.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_ann_idem", "inputSchema": {"type": "object"}, "annotations": {"idempotentHint": "false"}}]}}',
+            "Invalid field 'result.tools[0].annotations.idempotentHint': expected a boolean.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_ann_open", "inputSchema": {"type": "object"}, "annotations": {"openWorldHint": []}}]}}',
+            "Invalid field 'result.tools[0].annotations.openWorldHint': expected a boolean.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_icons", "inputSchema": {"type": "object"}, "icons": {}}]}}',
+            "Invalid field 'result.tools[0].icons': expected a JSON array.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_icon_src", "inputSchema": {"type": "object"}, "icons": [{"mimeType": "image/png"}]}]}}',
+            "Missing required field 'result.tools[0].icons[0].src': expected a non-empty string.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_icon_sizes", "inputSchema": {"type": "object"}, "icons": [{"src": "https://example.com/i.png", "sizes": ["48x48", 96]}]}]}}',
+            "Invalid field 'result.tools[0].icons[0].sizes[1]': expected a string.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_exec", "inputSchema": {"type": "object"}, "execution": {"taskSupport": "SECRET_MODE"}}]}}',
+            "Invalid field 'result.tools[0].execution.taskSupport': expected one of 'forbidden', 'optional', 'required'.",
+        ),
+        (
+            '{"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "bad_meta", "inputSchema": {"type": "object"}, "_meta": "SECRET_META_VAL"}]}}',
+            "Invalid field 'result.tools[0]._meta': expected a JSON object.",
         ),
         (
             (
@@ -306,8 +483,18 @@ def test_validation_rejects_invalid_exports_without_leaking_body(
 
     with pytest.raises(McpCatalogReportError, match=re.escape(expected_fragment)) as exc:
         analyze_mcp_catalog_file(export_file)
-    assert "SECRET_ERR" not in str(exc.value)
-    assert "SECRET_SCHEMA_VALUE" not in str(exc.value)
+    message = str(exc.value)
+    for secret in (
+        "SECRET_ERR",
+        "SECRET_SCHEMA_VALUE",
+        "SECRET_CURSOR",
+        "SECRET_DESC",
+        "SECRET_OUT",
+        "SECRET_ANN",
+        "SECRET_MODE",
+        "SECRET_META_VAL",
+    ):
+        assert secret not in message
 
 
 def test_text_and_json_agreement_no_leakage_and_input_file_unchanged(
