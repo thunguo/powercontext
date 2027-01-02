@@ -1,0 +1,119 @@
+{
+  "proxy_status": {
+    "seeded": {
+      "scope_id": "scp_6h6wksm5zab30q65wtbst3bznk",
+      "scope_title": "PR #3653 Retry Verification",
+      "artifact_id": "art_82de8ffddb5a43d5a75000b5ff28d6da",
+      "companion_artifact_id": "art_6e5e145e6edc4501987b7343c8bad87c",
+      "seeded_revision": 3
+    },
+    "search_calls": 2,
+    "detail_rev3_calls": 2,
+    "state_calls": 0,
+    "rev4_published": true,
+    "requests": [
+      {
+        "method": "GET",
+        "path": "/v1/scopes/scp_6h6wksm5zab30q65wtbst3bznk",
+        "fault_injected": null,
+        "status": 200,
+        "request_body": null,
+        "seq": 1,
+        "ts": 1798901829.695
+      },
+      {
+        "method": "GET",
+        "path": "/v1/server-info",
+        "fault_injected": null,
+        "status": 200,
+        "request_body": null,
+        "seq": 2,
+        "ts": 1798901829.698
+      },
+      {
+        "method": "GET",
+        "path": "/v1/connection/identity",
+        "fault_injected": null,
+        "status": 200,
+        "request_body": null,
+        "seq": 3,
+        "ts": 1798901829.7
+      },
+      {
+        "method": "GET",
+        "path": "/v1/capabilities",
+        "fault_injected": null,
+        "status": 200,
+        "request_body": null,
+        "seq": 4,
+        "ts": 1798901829.703
+      },
+      {
+        "method": "POST",
+        "path": "/v1/stats",
+        "fault_injected": null,
+        "status": 422,
+        "request_body": "{\"scope_id\": \"scp_6h6wksm5zab30q65wtbst3bznk\", \"period\": \"30d\"}",
+        "seq": 5,
+        "ts": 1798901830.457
+      },
+      {
+        "method": "POST",
+        "path": "/v1/atomic-memory/list",
+        "fault_injected": null,
+        "status": 200,
+        "request_body": "{\"scope_id\": \"scp_6h6wksm5zab30q65wtbst3bznk\", \"states\": [\"active\", \"forgotten\", \"merged\", \"retired\"], \"limit\": 20}",
+        "seq": 6,
+        "ts": 1798901830.508
+      },
+      {
+        "method": "POST",
+        "path": "/v1/memory/search",
+        "fault_injected": "HTTP 503 (first search attempt)",
+        "status": 503,
+        "request_body": "{\"scope_id\": \"scp_6h6wksm5zab30q65wtbst3bznk\", \"query\": \"Release checklist\", \"limit\": 10, \"mode\": \"fts\"}",
+        "seq": 7,
+        "ts": 1798901830.91
+      },
+      {
+        "method": "POST",
+        "path": "/v1/memory/search",
+        "fault_injected": null,
+        "status": 200,
+        "request_body": "{\"scope_id\": \"scp_6h6wksm5zab30q65wtbst3bznk\", \"query\": \"Release checklist\", \"limit\": 10, \"mode\": \"fts\"}",
+        "seq": 8,
+        "ts": 1798901831.373
+      },
+      {
+        "method": "GET",
+        "path": "/v1/scopes/scp_6h6wksm5zab30q65wtbst3bznk/artifacts/atomic-memory/art_82de8ffddb5a43d5a75000b5ff28d6da/revisions/3",
+        "fault_injected": "HTTP 503 (first exact rev 3 read)",
+        "note": "published rev 4 on real server before retry",
+        "status": 503,
+        "seq": 9,
+        "ts": 1798901831.939
+      },
+      {
+        "method": "GET",
+        "path": "/v1/scopes/scp_6h6wksm5zab30q65wtbst3bznk/artifacts/atomic-memory/art_82de8ffddb5a43d5a75000b5ff28d6da/revisions/3",
+        "fault_injected": null,
+        "status": 200,
+        "request_body": null,
+        "seq": 10,
+        "ts": 1798901832.517
+      }
+    ]
+  },
+  "live_server_head_after_retry": {
+    "artifact": {
+      "family": "atomic-memory",
+      "artifact_id": "art_82de8ffddb5a43d5a75000b5ff28d6da",
+      "revision": 4
+    },
+    "state": "active",
+    "state_version": 0,
+    "merged_into_id": null
+  },
+  "detail_panel_verified_contains_rev3": true,
+  "detail_panel_verified_excludes_rev4": true
+}
