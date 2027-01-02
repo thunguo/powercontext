@@ -193,6 +193,28 @@ limitations under the License.
     return Boolean(error && (error.name === 'AbortError' || error.code === 'ABORT_ERR'));
   }
 
+  function isAccessDeniedKind(kind) {
+    return kind === 'unauthorized' || kind === 'forbidden';
+  }
+
+  async function readJsonSafely(response, signal) {
+    let payload = null;
+    try {
+      payload = await response.json();
+    } catch (error) {
+      if (isAbortError(error) || (signal && signal.aborted)) {
+        throw error;
+      }
+      payload = null;
+    }
+    if (signal && signal.aborted) {
+      const abortError = new Error('aborted');
+      abortError.name = 'AbortError';
+      throw abortError;
+    }
+    return payload;
+  }
+
   function createSkillPackageController(options) {
     const {
       scope,
@@ -216,43 +238,56 @@ limitations under the License.
       skillName: String(skillName || ''),
       lang: String(lang || 'en'),
       manifest: initialManifest || null,
-      manifestController: null,
-      downloadController: null,
-      manifestToken: 0,
-      downloadToken: 0,
       accessGeneration: 0,
       suspended: false,
     };
 
-    function matchesCurrent(target) {
-      return (
-        !state.suspended &&
-        state.scope === target.scope &&
-        state.artifact === target.artifact &&
-        state.revision === target.revision
-      );
+    const channels = {
+      manifest: {controller: null, token: 0},
+      download: {controller: null, token: 0},
+    };
+
+    function resolveTarget(override = {}) {
+      return {
+        scope: override.scope !== undefined ? String(override.scope) : state.scope,
+        artifact: override.artifact !== undefined ? String(override.artifact) : state.artifact,
+        revision: override.revision !== undefined ? Number(override.revision) : state.revision,
+      };
     }
 
-    function isManifestCurrent(target, token, generation, signal) {
-      return (
-        matchesCurrent(target) &&
-        state.manifestToken === token &&
-        state.accessGeneration === generation &&
-        !(signal && signal.aborted)
-      );
+    function abortChannel(channel) {
+      const slot = channels[channel];
+      if (slot.controller) {
+        slot.controller.abort();
+        slot.controller = null;
+      }
+      slot.token += 1;
     }
 
-    function isDownloadCurrent(token, generation, signal) {
-      return (
-        !state.suspended &&
-        state.downloadToken === token &&
-        state.accessGeneration === generation &&
-        !(signal && signal.aborted)
-      );
-    }
-
-    function isAccessDenied(kind) {
-      return kind === 'unauthorized' || kind === 'forbidden';
+    function beginRequest(channel, target) {
+      abortChannel(channel);
+      const slot = channels[channel];
+      const controller = new AbortController();
+      slot.controller = controller;
+      const token = slot.token;
+      const generation = state.accessGeneration;
+      return {
+        signal: controller.signal,
+        isCurrent: () =>
+          !state.suspended &&
+          slot.token === token &&
+          state.accessGeneration === generation &&
+          !controller.signal.aborted &&
+          (channel !== 'manifest' ||
+            (state.scope === target.scope &&
+              state.artifact === target.artifact &&
+              state.revision === target.revision)),
+        finish: () => {
+          if (slot.controller === controller) {
+            slot.controller = null;
+          }
+        },
+      };
     }
 
     function manifestCacheMatches(target) {
@@ -265,23 +300,38 @@ limitations under the License.
       );
     }
 
-    function abortAll() {
-      if (state.manifestController) {
-        state.manifestController.abort();
-        state.manifestController = null;
-      }
-      if (state.downloadController) {
-        state.downloadController.abort();
-        state.downloadController = null;
-      }
-    }
-
     function invalidateOutstandingReads() {
       state.accessGeneration += 1;
-      state.manifestToken += 1;
-      state.downloadToken += 1;
       state.manifest = null;
-      abortAll();
+      abortChannel('manifest');
+      abortChannel('download');
+    }
+
+    function failRequest(eventType, kind, target, extra = {}) {
+      if (isAccessDeniedKind(kind)) {
+        invalidateOutstandingReads();
+      } else if (eventType === 'manifest_error') {
+        state.manifest = null;
+      }
+      onStateChange({
+        type: eventType,
+        kind,
+        scope: target.scope,
+        artifact: target.artifact,
+        revision: target.revision,
+        ...extra,
+      });
+      return {ok: false, kind, ...(extra.reason ? {reason: extra.reason} : {})};
+    }
+
+    function reportHttpFailure(status, payload = null, override = {}) {
+      const target = resolveTarget(override);
+      state.suspended = false;
+      state.scope = target.scope;
+      state.artifact = target.artifact;
+      state.revision = target.revision;
+      const kind = classifyHttpError(status, payload);
+      return failRequest('manifest_error', kind, target, {status});
     }
 
     function clear(reason = 'cleared') {
@@ -312,20 +362,7 @@ limitations under the License.
         cache: 'no-store',
         signal,
       });
-      let payload = null;
-      try {
-        payload = await response.json();
-      } catch (error) {
-        if (isAbortError(error) || (signal && signal.aborted)) {
-          throw error;
-        }
-        payload = null;
-      }
-      if (signal && signal.aborted) {
-        const abortError = new Error('aborted');
-        abortError.name = 'AbortError';
-        throw abortError;
-      }
+      const payload = await readJsonSafely(response, signal);
       if (!response.ok) {
         return {ok: false, kind: classifyHttpError(response.status, payload), status: response.status};
       }
@@ -347,22 +384,14 @@ limitations under the License.
     }
 
     async function loadManifest(override = {}) {
-      const target = {
-        scope: override.scope !== undefined ? String(override.scope) : state.scope,
-        artifact: override.artifact !== undefined ? String(override.artifact) : state.artifact,
-        revision: override.revision !== undefined ? Number(override.revision) : state.revision,
-      };
+      const target = resolveTarget(override);
       if (override.skillName !== undefined) state.skillName = String(override.skillName || '');
       state.suspended = false;
       state.scope = target.scope;
       state.artifact = target.artifact;
       state.revision = target.revision;
-      if (state.manifestController) state.manifestController.abort();
-      const controller = new AbortController();
-      state.manifestController = controller;
-      const token = (state.manifestToken += 1);
-      const generation = state.accessGeneration;
       state.manifest = null;
+      const req = beginRequest('manifest', target);
 
       onStateChange({
         type: 'manifest_loading',
@@ -372,25 +401,10 @@ limitations under the License.
       });
 
       try {
-        const result = await fetchManifestFor(target, controller.signal);
-        if (!isManifestCurrent(target, token, generation, controller.signal)) {
-          return {stale: true};
-        }
+        const result = await fetchManifestFor(target, req.signal);
+        if (!req.isCurrent()) return {stale: true};
         if (!result.ok) {
-          if (isAccessDenied(result.kind)) {
-            invalidateOutstandingReads();
-          } else {
-            state.manifest = null;
-          }
-          onStateChange({
-            type: 'manifest_error',
-            kind: result.kind,
-            status: result.status,
-            scope: target.scope,
-            artifact: target.artifact,
-            revision: target.revision,
-          });
-          return {ok: false, kind: result.kind};
+          return failRequest('manifest_error', result.kind, target, {status: result.status});
         }
         if (!result.packaged) {
           state.manifest = null;
@@ -417,31 +431,17 @@ limitations under the License.
         });
         return {ok: true, packaged: true, manifest: result.payload};
       } catch (error) {
-        if (isAbortError(error) || !isManifestCurrent(target, token, generation, controller.signal)) {
+        if (isAbortError(error) || !req.isCurrent()) {
           return {stale: true};
         }
-        state.manifest = null;
-        onStateChange({
-          type: 'manifest_error',
-          kind: 'transfer',
-          scope: target.scope,
-          artifact: target.artifact,
-          revision: target.revision,
-        });
-        return {ok: false, kind: 'transfer'};
+        return failRequest('manifest_error', 'transfer', target);
       } finally {
-        if (state.manifestController === controller) {
-          state.manifestController = null;
-        }
+        req.finish();
       }
     }
 
     async function selectRevision(nextRevision, extra = {}) {
-      if (state.downloadController) {
-        state.downloadController.abort();
-        state.downloadController = null;
-      }
-      state.downloadToken += 1;
+      abortChannel('download');
       return loadManifest({
         scope: extra.scope !== undefined ? extra.scope : state.scope,
         artifact: extra.artifact !== undefined ? extra.artifact : state.artifact,
@@ -451,17 +451,13 @@ limitations under the License.
     }
 
     async function downloadRevision(requestedRevision = state.revision, extra = {}) {
-      const target = {
-        scope: extra.scope !== undefined ? String(extra.scope) : state.scope,
-        artifact: extra.artifact !== undefined ? String(extra.artifact) : state.artifact,
-        revision: Number(requestedRevision),
-      };
+      const target = resolveTarget({
+        scope: extra.scope,
+        artifact: extra.artifact,
+        revision: requestedRevision,
+      });
       if (state.suspended) return {stale: true};
-      if (state.downloadController) state.downloadController.abort();
-      const controller = new AbortController();
-      state.downloadController = controller;
-      const token = (state.downloadToken += 1);
-      const generation = state.accessGeneration;
+      const req = beginRequest('download', target);
 
       onStateChange({
         type: 'download_started',
@@ -473,31 +469,13 @@ limitations under the License.
       try {
         let manifest = manifestCacheMatches(target) ? state.manifest : null;
         if (!manifest) {
-          const manifestResult = await fetchManifestFor(target, controller.signal);
-          if (!isDownloadCurrent(token, generation, controller.signal)) return {stale: true};
+          const manifestResult = await fetchManifestFor(target, req.signal);
+          if (!req.isCurrent()) return {stale: true};
           if (!manifestResult.ok) {
-            if (isAccessDenied(manifestResult.kind)) {
-              invalidateOutstandingReads();
-            }
-            onStateChange({
-              type: 'download_error',
-              kind: manifestResult.kind,
-              status: manifestResult.status,
-              scope: target.scope,
-              artifact: target.artifact,
-              revision: target.revision,
-            });
-            return {ok: false, kind: manifestResult.kind};
+            return failRequest('download_error', manifestResult.kind, target, {status: manifestResult.status});
           }
           if (!manifestResult.packaged) {
-            onStateChange({
-              type: 'download_error',
-              kind: 'instruction_only',
-              scope: target.scope,
-              artifact: target.artifact,
-              revision: target.revision,
-            });
-            return {ok: false, kind: 'instruction_only'};
+            return failRequest('download_error', 'instruction_only', target);
           }
           manifest = manifestResult.payload;
         }
@@ -512,50 +490,30 @@ limitations under the License.
         const response = await fetchImpl(downloadUrl, {
           credentials: 'same-origin',
           cache: 'no-store',
-          signal: controller.signal,
+          signal: req.signal,
         });
-        if (!isDownloadCurrent(token, generation, controller.signal)) return {stale: true};
+        if (!req.isCurrent()) return {stale: true};
 
         const contentType = response.headers && typeof response.headers.get === 'function'
           ? String(response.headers.get('content-type') || '').toLowerCase()
           : 'application/json';
 
         if (!response.ok) {
-          let payload = null;
-          try {
-            payload = await response.json();
-          } catch (error) {
-            if (isAbortError(error) || !isDownloadCurrent(token, generation, controller.signal)) {
-              return {stale: true};
-            }
-            payload = null;
-          }
-          if (!isDownloadCurrent(token, generation, controller.signal)) {
-            return {stale: true};
-          }
-          const kind = classifyHttpError(response.status, payload);
-          if (isAccessDenied(kind)) {
-            invalidateOutstandingReads();
-          }
-          onStateChange({
-            type: 'download_error',
-            kind,
+          const payload = await readJsonSafely(response, req.signal);
+          if (!req.isCurrent()) return {stale: true};
+          return failRequest('download_error', classifyHttpError(response.status, payload), target, {
             status: response.status,
-            scope: target.scope,
-            artifact: target.artifact,
-            revision: target.revision,
           });
-          return {ok: false, kind};
         }
 
         let bytes;
         let filename = buildDownloadFilename(manifest.name || state.skillName, target.artifact, target.revision);
         if (contentType.includes('application/zip')) {
           bytes = new Uint8Array(await response.arrayBuffer());
-          if (!isDownloadCurrent(token, generation, controller.signal)) return {stale: true};
+          if (!req.isCurrent()) return {stale: true};
         } else {
           const payload = await response.json();
-          if (!isDownloadCurrent(token, generation, controller.signal)) return {stale: true};
+          if (!req.isCurrent()) return {stale: true};
           if (
             !payload ||
             payload.scope_id !== target.scope ||
@@ -564,40 +522,19 @@ limitations under the License.
             !payload.package ||
             typeof payload.archive_base64 !== 'string'
           ) {
-            onStateChange({
-              type: 'download_error',
-              kind: 'integrity',
-              scope: target.scope,
-              artifact: target.artifact,
-              revision: target.revision,
-            });
-            return {ok: false, kind: 'integrity'};
+            return failRequest('download_error', 'integrity', target);
           }
           if (
             payload.package.archive_size !== manifest.package.archive_size ||
             normalizeSha256Digest(payload.package.archive_digest) !==
               normalizeSha256Digest(manifest.package.archive_digest)
           ) {
-            onStateChange({
-              type: 'download_error',
-              kind: 'integrity',
-              scope: target.scope,
-              artifact: target.artifact,
-              revision: target.revision,
-            });
-            return {ok: false, kind: 'integrity'};
+            return failRequest('download_error', 'integrity', target);
           }
           try {
             bytes = decodeBase64Strict(payload.archive_base64);
           } catch {
-            onStateChange({
-              type: 'download_error',
-              kind: 'integrity',
-              scope: target.scope,
-              artifact: target.artifact,
-              revision: target.revision,
-            });
-            return {ok: false, kind: 'integrity'};
+            return failRequest('download_error', 'integrity', target);
           }
           if (typeof payload.filename === 'string' && payload.filename) {
             filename = payload.filename;
@@ -610,17 +547,9 @@ limitations under the License.
           manifest.package.archive_digest,
           subtle
         );
-        if (!isDownloadCurrent(token, generation, controller.signal)) return {stale: true};
+        if (!req.isCurrent()) return {stale: true};
         if (!verified.ok) {
-          onStateChange({
-            type: 'download_error',
-            kind: 'integrity',
-            reason: verified.reason,
-            scope: target.scope,
-            artifact: target.artifact,
-            revision: target.revision,
-          });
-          return {ok: false, kind: 'integrity', reason: verified.reason};
+          return failRequest('download_error', 'integrity', target, {reason: verified.reason});
         }
 
         if (typeof saveFile === 'function') {
@@ -637,21 +566,12 @@ limitations under the License.
         });
         return {ok: true, filename, size: verified.size, digest: verified.digest, bytes};
       } catch (error) {
-        if (isAbortError(error) || !isDownloadCurrent(token, generation, controller.signal)) {
+        if (isAbortError(error) || !req.isCurrent()) {
           return {stale: true};
         }
-        onStateChange({
-          type: 'download_error',
-          kind: 'transfer',
-          scope: target.scope,
-          artifact: target.artifact,
-          revision: target.revision,
-        });
-        return {ok: false, kind: 'transfer'};
+        return failRequest('download_error', 'transfer', target);
       } finally {
-        if (state.downloadController === controller) {
-          state.downloadController = null;
-        }
+        req.finish();
       }
     }
 
@@ -667,6 +587,7 @@ limitations under the License.
       loadManifest,
       selectRevision,
       downloadRevision,
+      reportHttpFailure,
       clear,
       resume,
     };
@@ -829,6 +750,35 @@ limitations under the License.
   function mountDom() {
     if (typeof document === 'undefined') return;
     const instances = new Map();
+    let lastLocationKey = `${location.pathname || ''}${location.search || ''}`;
+    let lastLocationHash = location.hash || '';
+
+    function rememberLocation() {
+      lastLocationKey = `${location.pathname || ''}${location.search || ''}`;
+      lastLocationHash = location.hash || '';
+    }
+
+    function targetFromUrl(root, pathOverride) {
+      const fallback = {
+        scope: root.dataset.scope || '',
+        artifact: root.dataset.artifact || '',
+        revision: Number(root.dataset.revision),
+      };
+      try {
+        const url = new URL(pathOverride || location.href, location.href);
+        const scope = url.searchParams.get('scope');
+        const artifact = url.searchParams.get('artifact');
+        const revParam = url.searchParams.get('revision');
+        const revision = revParam !== null ? Number(revParam) : NaN;
+        return {
+          scope: scope || fallback.scope,
+          artifact: artifact || fallback.artifact,
+          revision: Number.isInteger(revision) && revision > 0 ? revision : fallback.revision,
+        };
+      } catch {
+        return fallback;
+      }
+    }
 
     function bindRoot(root) {
       if (instances.has(root)) return;
@@ -839,6 +789,8 @@ limitations under the License.
       const retryButton = root.querySelector('[data-skill-package-retry]');
       const feedback = root.querySelector('[data-skill-package-feedback]');
       const body = root.querySelector('[data-skill-package-body]');
+      const container = root.closest('.skill-reading') || document;
+      const historyDownloadLinks = Array.from(container.querySelectorAll('#revision-history [data-skill-package-download]'));
 
       function setFeedback(text, isError) {
         if (!feedback) return;
@@ -848,7 +800,14 @@ limitations under the License.
         feedback.setAttribute('role', isError ? 'alert' : 'status');
       }
 
-      function syncHeader(scope, artifact, revision, canDownload) {
+      function setDownloadVisibility(canDownloadCard, canDownloadHistory = canDownloadCard) {
+        if (downloadLink) downloadLink.hidden = !canDownloadCard;
+        for (const link of historyDownloadLinks) {
+          link.hidden = !canDownloadHistory;
+        }
+      }
+
+      function syncHeader(scope, artifact, revision, canDownloadCard, canDownloadHistory = canDownloadCard) {
         root.dataset.scope = scope;
         root.dataset.artifact = artifact;
         root.dataset.revision = String(revision);
@@ -868,8 +827,8 @@ limitations under the License.
               lang: root.dataset.lang || 'en',
             })
           );
-          downloadLink.hidden = !canDownload;
         }
+        setDownloadVisibility(canDownloadCard, canDownloadHistory);
       }
 
       const controller = createSkillPackageController({
@@ -885,15 +844,16 @@ limitations under the License.
         onStateChange: event => {
           if (!root.isConnected) return;
           if (event.type === 'cleared') {
+            root.removeAttribute('aria-busy');
             body?.replaceChildren();
             setFeedback('', false);
-            if (downloadLink) downloadLink.hidden = true;
+            setDownloadVisibility(false, false);
             return;
           }
           if (event.type === 'manifest_loading') {
             root.setAttribute('aria-busy', 'true');
             root.dataset.packageState = 'loading';
-            syncHeader(event.scope, event.artifact, event.revision, false);
+            syncHeader(event.scope, event.artifact, event.revision, false, false);
             body?.replaceChildren();
             setFeedback(formatTemplate(labels.loading, {revision: event.revision}), false);
             if (retryButton) retryButton.hidden = true;
@@ -902,7 +862,7 @@ limitations under the License.
           if (event.type === 'manifest_ready') {
             root.removeAttribute('aria-busy');
             root.dataset.packageState = 'packaged';
-            syncHeader(event.scope, event.artifact, event.revision, true);
+            syncHeader(event.scope, event.artifact, event.revision, true, true);
             setFeedback('', false);
             if (retryButton) retryButton.hidden = false;
             if (body) renderManifestDom(body, labels, event);
@@ -911,7 +871,7 @@ limitations under the License.
           if (event.type === 'instruction_only') {
             root.removeAttribute('aria-busy');
             root.dataset.packageState = 'instruction_only';
-            syncHeader(event.scope, event.artifact, event.revision, false);
+            syncHeader(event.scope, event.artifact, event.revision, false, true);
             setFeedback('', false);
             if (retryButton) retryButton.hidden = true;
             if (body) renderInstructionOnlyDom(body, labels);
@@ -920,7 +880,7 @@ limitations under the License.
           if (event.type === 'manifest_error') {
             root.removeAttribute('aria-busy');
             root.dataset.packageState = 'error';
-            syncHeader(event.scope, event.artifact, event.revision, false);
+            syncHeader(event.scope, event.artifact, event.revision, false, !isAccessDeniedKind(event.kind));
             body?.replaceChildren();
             setFeedback(errorMessageForKind(labels, event.kind), true);
             if (retryButton) retryButton.hidden = false;
@@ -938,10 +898,10 @@ limitations under the License.
           }
           if (event.type === 'download_error') {
             root.removeAttribute('aria-busy');
-            if (event.kind === 'unauthorized' || event.kind === 'forbidden') {
+            if (isAccessDeniedKind(event.kind)) {
               root.dataset.packageState = 'error';
               body?.replaceChildren();
-              if (downloadLink) downloadLink.hidden = true;
+              setDownloadVisibility(false, false);
             }
             setFeedback(errorMessageForKind(labels, event.kind), true);
             if (retryButton) retryButton.hidden = false;
@@ -949,7 +909,7 @@ limitations under the License.
         },
       });
 
-      const entry = {controller, navigation: null};
+      const entry = {controller, navigation: null, historyRestoreXhr: null};
       instances.set(root, entry);
 
       if (downloadLink) {
@@ -984,7 +944,6 @@ limitations under the License.
         });
       }
 
-      const container = root.closest('.skill-reading') || document;
       container.querySelectorAll('[data-skill-package-preview]').forEach(button => {
         if (button.dataset.skillPackageBound === '1') return;
         button.dataset.skillPackageBound = '1';
@@ -1000,7 +959,7 @@ limitations under the License.
         });
       });
 
-      container.querySelectorAll('#revision-history [data-skill-package-download]').forEach(link => {
+      historyDownloadLinks.forEach(link => {
         if (link.dataset.skillPackageBound === '1') return;
         link.dataset.skillPackageBound = '1';
         link.addEventListener('click', event => {
@@ -1026,7 +985,16 @@ limitations under the License.
       });
     }
 
+    function revalidateInstance(root, entry, reason, pathOverride) {
+      const target = targetFromUrl(root, pathOverride);
+      entry.navigation = null;
+      entry.historyRestoreXhr = null;
+      entry.controller.clear(reason);
+      void entry.controller.loadManifest(target);
+    }
+
     function mount() {
+      rememberLocation();
       for (const [root, entry] of instances) {
         if (!root.isConnected) {
           entry.controller.clear('unmount');
@@ -1048,7 +1016,8 @@ limitations under the License.
           url.searchParams.has('artifact') && url.searchParams.get('artifact') !== root.dataset.artifact;
         const revisionChanged =
           url.searchParams.has('revision') && url.searchParams.get('revision') !== root.dataset.revision;
-        if (url.pathname !== location.pathname || scopeChanged || artifactChanged || revisionChanged) {
+        const searchChanged = url.search !== (location.search || '');
+        if (url.pathname !== location.pathname || searchChanged || scopeChanged || artifactChanged || revisionChanged) {
           entry.navigation = event.detail.xhr;
           entry.controller.clear('scope_change');
         }
@@ -1060,6 +1029,10 @@ limitations under the License.
       for (const [root, entry] of instances) {
         if (!root.isConnected || entry.navigation !== xhr) continue;
         entry.navigation = null;
+        if (xhr && (xhr.status === 401 || xhr.status === 403)) {
+          entry.controller.reportHttpFailure(xhr.status);
+          continue;
+        }
         entry.controller.resume();
         void entry.controller.loadManifest();
       }
@@ -1078,6 +1051,59 @@ limitations under the License.
         entry.controller.clear('unmount');
       }
     });
+
+    document.addEventListener('htmx:historyCacheMiss', event => {
+      for (const [root, entry] of instances) {
+        if (!root.isConnected) continue;
+        entry.historyRestoreXhr = event.detail ? event.detail.xhr || null : null;
+        entry.controller.clear('history_restore');
+      }
+    });
+
+    document.addEventListener('htmx:historyCacheMissLoadError', event => {
+      const detail = event.detail || {};
+      const status = detail.xhr ? Number(detail.xhr.status) : 0;
+      for (const [root, entry] of instances) {
+        if (!root.isConnected) continue;
+        if (entry.historyRestoreXhr && detail.xhr && entry.historyRestoreXhr !== detail.xhr) continue;
+        entry.historyRestoreXhr = null;
+        const target = targetFromUrl(root, detail.path);
+        entry.controller.reportHttpFailure(status || 502, null, target);
+      }
+    });
+
+    document.addEventListener('htmx:historyRestore', event => {
+      mount();
+      const detail = event.detail || {};
+      if (detail.cacheMiss) return;
+      for (const [root, entry] of instances) {
+        if (!root.isConnected) continue;
+        revalidateInstance(root, entry, 'history_restore', detail.path);
+      }
+    });
+
+    if (typeof rootScope.addEventListener === 'function') {
+      rootScope.addEventListener('pageshow', event => {
+        if (!event || !event.persisted) return;
+        for (const [root, entry] of instances) {
+          if (!root.isConnected) continue;
+          revalidateInstance(root, entry, 'history_restore');
+        }
+      });
+
+      rootScope.addEventListener('popstate', event => {
+        const nextLocationKey = `${location.pathname || ''}${location.search || ''}`;
+        const nextHash = location.hash || '';
+        const hashOnlyChange = nextLocationKey === lastLocationKey && nextHash !== lastLocationHash;
+        rememberLocation();
+        if (hashOnlyChange) return;
+        if (event && event.state && event.state.htmx && typeof rootScope.htmx !== 'undefined') return;
+        for (const [root, entry] of instances) {
+          if (!root.isConnected) continue;
+          revalidateInstance(root, entry, 'history_restore');
+        }
+      });
+    }
 
     document.addEventListener('htmx:load', mount);
     document.addEventListener('DOMContentLoaded', mount);

@@ -1230,3 +1230,367 @@ main().catch(err => {
         text=True,
     )
     assert completed.returncode == 0, f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+
+
+def test_skill_package_history_restore_and_session_expiry_clears_dom() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not available on PATH")
+
+    script = r"""
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(process.argv[1], 'utf8');
+
+function makeElement(tag, initialAttrs = {}, initialDataset = {}) {
+  const listeners = new Map();
+  const attrs = new Map(Object.entries(initialAttrs));
+  return {
+    tagName: tag.toUpperCase(),
+    dataset: { ...initialDataset },
+    hidden: false,
+    isConnected: true,
+    textContent: '',
+    className: '',
+    style: {},
+    children: [],
+    setAttribute(name, value) { attrs.set(name, String(value)); },
+    getAttribute(name) { return attrs.has(name) ? attrs.get(name) : null; },
+    removeAttribute(name) { attrs.delete(name); },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchClick() {
+      const event = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+      };
+      for (const fn of listeners.get('click') || []) fn(event);
+      return event;
+    },
+    replaceChildren(...nodes) { this.children = nodes; },
+    append(...nodes) { this.children.push(...nodes); },
+    remove() {},
+    click() {},
+    scrollIntoView() {},
+  };
+}
+
+function createHarness(fetchImpl) {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const root = makeElement('section', {}, {
+    scope: 'sc_1',
+    artifact: 'sk_1',
+    revision: '2',
+    skillName: 'release-check',
+    lang: 'en',
+    manifestEndpoint: '/dashboard/skill-package/manifest',
+    downloadEndpoint: '/dashboard/skill-package/download',
+  });
+  const revisionBadge = makeElement('span');
+  const detailLink = makeElement('a', {}, { scope: 'sc_1', artifact: 'sk_1', revision: '2' });
+  const retryButton = makeElement('button');
+  const feedback = makeElement('div');
+  const body = makeElement('div');
+  body.children = [makeElement('div')]; // Simulate SSR-rendered revision 2 manifest
+  const labelsScript = makeElement('script');
+  labelsScript.textContent = JSON.stringify({
+    revision: 'Revision',
+    file_count: 'Files',
+    archive_size: 'Archive size',
+    unpacked_size: 'Unpacked size',
+    root_dir: 'Package root',
+    category_instructions: 'Instructions',
+    category_references: 'Reference',
+    category_scripts: 'Script',
+    category_other: 'File',
+    executable: 'Executable',
+    non_executable: 'Non-executable',
+    downloading: 'Downloading...',
+    download_ready: 'Downloaded {filename}',
+    loading: 'Loading {revision}',
+    instruction_only_title: 'Instructions only',
+    instruction_only_body: 'No package',
+    error_unauthorized: 'Sign in is required to view or download this Skill package.',
+    error_forbidden: 'Access denied.',
+    error_not_found: 'Not found',
+    error_transfer: 'Transfer failed',
+    error_integrity: 'Integrity failed',
+  });
+  const historyPreviewRev1 = makeElement('button', {}, { scope: 'sc_1', artifact: 'sk_1', revision: '1' });
+  const historyDownloadRev1 = makeElement('a', {}, { scope: 'sc_1', artifact: 'sk_1', revision: '1' });
+  const historyDownloadRev2 = makeElement('a', {}, { scope: 'sc_1', artifact: 'sk_1', revision: '2' });
+
+  root.querySelector = selector => ({
+    '[data-skill-package-labels]': labelsScript,
+    '[data-skill-package-initial]': null,
+    '[data-skill-package-revision]': revisionBadge,
+    '[data-skill-package-download]': detailLink,
+    '[data-skill-package-retry]': retryButton,
+    '[data-skill-package-feedback]': feedback,
+    '[data-skill-package-body]': body,
+  })[selector] || null;
+  const container = {
+    querySelectorAll(selector) {
+      if (selector === '[data-skill-package-preview]') return [historyPreviewRev1];
+      if (selector === '#revision-history [data-skill-package-download]') {
+        return [historyDownloadRev1, historyDownloadRev2];
+      }
+      return [];
+    },
+  };
+  root.closest = () => container;
+
+  const doc = {
+    body: { appendChild() {} },
+    createElement(tag) { return makeElement(tag); },
+    querySelectorAll(selector) {
+      return selector === '[data-skill-package]' ? [root] : [];
+    },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+
+  const loc = {
+    href: 'http://127.0.0.1:8000/dashboard/skill?scope=sc_1&artifact=sk_1&revision=1',
+    pathname: '/dashboard/skill',
+    search: '?scope=sc_1&artifact=sk_1&revision=1',
+    hash: '',
+  };
+
+  const sandbox = {
+    document: doc,
+    location: loc,
+    URL: Object.assign(function URLWrapper(u, base) { return new globalThis.URL(u, base); }, {
+      createObjectURL: () => 'blob:verified-zip',
+      revokeObjectURL: () => {},
+    }),
+    URLSearchParams,
+    AbortController,
+    Headers,
+    Blob,
+    Uint8Array,
+    atob,
+    setTimeout,
+    fetch: fetchImpl,
+    crypto: crypto.webcrypto,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  vm.runInNewContext(source, sandbox, { filename: 'skill-package.js' });
+  for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
+
+  function dispatchDoc(type, detail = {}) {
+    for (const fn of docListeners.get(type) || []) fn({ type, detail });
+  }
+  function dispatchWin(type, event = {}) {
+    for (const fn of winListeners.get(type) || []) fn({ type, ...event });
+  }
+
+  return {
+    root,
+    body,
+    feedback,
+    detailLink,
+    retryButton,
+    historyPreviewRev1,
+    historyDownloadRev1,
+    historyDownloadRev2,
+    loc,
+    dispatchDoc,
+    dispatchWin,
+  };
+}
+
+async function flush() {
+  await new Promise(resolve => setTimeout(resolve, 25));
+}
+
+async function main() {
+  const rev1Payload = {
+    packaged: true,
+    scope_id: 'sc_1',
+    artifact_id: 'sk_1',
+    revision: 1,
+    name: 'release-check',
+    package: {
+      archive_size: 16,
+      archive_digest: 'a'.repeat(64),
+      tree_digest: 'b'.repeat(64),
+      file_count: 2,
+      uncompressed_size: 40,
+    },
+    files: [
+      { path: 'SKILL.md', size: 15, executable: false, media_type: 'text/markdown', digest: '1'.repeat(64) },
+      { path: 'docs/指南.md', size: 25, executable: false, media_type: 'text/markdown', digest: '2'.repeat(64) },
+    ],
+  };
+  const rev2Payload = {
+    ...rev1Payload,
+    revision: 2,
+    package: { ...rev1Payload.package, file_count: 3, uncompressed_size: 60 },
+    files: [
+      ...rev1Payload.files,
+      { path: 'scripts/check.sh', size: 20, executable: true, media_type: 'application/x-sh', digest: '3'.repeat(64) },
+    ],
+  };
+
+  let authenticated = true;
+  const h = createHarness(async url => {
+    if (!authenticated) {
+      return {
+        ok: false,
+        status: 401,
+        headers: new Headers({ 'content-type': 'text/html' }),
+        json: async () => { throw new SyntaxError('Unexpected token <'); },
+      };
+    }
+    if (url.includes('/manifest')) {
+      return { ok: true, status: 200, json: async () => (url.includes('revision=2') ? rev2Payload : rev1Payload) };
+    }
+    throw new Error('Unexpected URL: ' + url);
+  });
+
+  // Switch to revision 1 while authenticated -> manifest & download controls visible
+  h.historyPreviewRev1.dispatchClick();
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'packaged');
+  assert.equal(h.body.children.length, 2);
+  assert.equal(h.detailLink.hidden, false);
+  assert.equal(h.historyDownloadRev1.hidden, false);
+  assert.equal(h.historyDownloadRev2.hidden, false);
+
+  // Hash-only popstate (#revision-history) must NOT clear a valid preview
+  h.loc.hash = '#revision-history';
+  h.loc.href = 'http://127.0.0.1:8000/dashboard/skill?scope=sc_1&artifact=sk_1&revision=1#revision-history';
+  h.dispatchWin('popstate', { state: null });
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'packaged');
+  assert.equal(h.body.children.length, 2);
+
+  // Now expire the session (401)
+  authenticated = false;
+
+  // Case A: HTMX Back navigation (historyCacheSize: 0 -> historyCacheMiss -> 401 historyCacheMissLoadError)
+  const backXhr = { status: 401 };
+  h.dispatchDoc('htmx:historyCacheMiss', {
+    path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
+    xhr: backXhr,
+  });
+  assert.equal(h.body.children.length, 0, 'historyCacheMiss must clear previous files immediately');
+  assert.equal(h.detailLink.hidden, true, 'historyCacheMiss must hide card download link');
+  assert.equal(h.historyDownloadRev1.hidden, true, 'historyCacheMiss must hide history download links');
+  assert.equal(h.historyDownloadRev2.hidden, true);
+
+  h.dispatchDoc('htmx:historyCacheMissLoadError', {
+    path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
+    xhr: backXhr,
+  });
+  assert.equal(h.root.dataset.packageState, 'error');
+  assert.equal(h.root.dataset.revision, '2');
+  assert.equal(h.body.children.length, 0);
+  assert.equal(h.detailLink.hidden, true);
+  assert.equal(h.historyDownloadRev1.hidden, true);
+  assert.equal(h.historyDownloadRev2.hidden, true);
+  assert.match(h.feedback.textContent, /Sign in is required/);
+  assert.equal(h.retryButton.hidden, false);
+
+  // Re-authenticate and reload rev 1 so we can test bfcache pageshow, cached htmx:historyRestore, and popstate
+  authenticated = true;
+  h.historyPreviewRev1.dispatchClick();
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'packaged');
+  assert.equal(h.body.children.length, 2);
+  assert.equal(h.detailLink.hidden, false);
+  assert.equal(h.historyDownloadRev1.hidden, false);
+
+  // Case B: bfcache pageshow (persisted: true) after 401
+  authenticated = false;
+  h.dispatchWin('pageshow', { persisted: true });
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'error');
+  assert.equal(h.body.children.length, 0);
+  assert.equal(h.detailLink.hidden, true);
+  assert.equal(h.historyDownloadRev1.hidden, true);
+  assert.match(h.feedback.textContent, /Sign in is required/);
+
+  // Re-authenticate -> load rev 1 -> expire -> Case C: cached htmx:historyRestore (!cacheMiss)
+  authenticated = true;
+  h.historyPreviewRev1.dispatchClick();
+  await flush();
+  assert.equal(h.body.children.length, 2);
+  authenticated = false;
+  h.dispatchDoc('htmx:historyRestore', {
+    path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
+    cacheMiss: false,
+  });
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'error');
+  assert.equal(h.body.children.length, 0);
+  assert.equal(h.detailLink.hidden, true);
+  assert.equal(h.historyDownloadRev1.hidden, true);
+  assert.match(h.feedback.textContent, /Sign in is required/);
+
+  // Re-authenticate -> load rev 1 -> expire -> Case D: non-HTMX popstate Back
+  authenticated = true;
+  h.historyPreviewRev1.dispatchClick();
+  await flush();
+  assert.equal(h.body.children.length, 2);
+  authenticated = false;
+  h.loc.search = '?scope=sc_1&artifact=sk_1&revision=2';
+  h.loc.hash = '';
+  h.loc.href = 'http://127.0.0.1:8000/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2';
+  h.dispatchWin('popstate', { state: null });
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'error');
+  assert.equal(h.body.children.length, 0);
+  assert.equal(h.detailLink.hidden, true);
+  assert.equal(h.historyDownloadRev1.hidden, true);
+  assert.match(h.feedback.textContent, /Sign in is required/);
+
+  // Re-authenticate -> clicking Reload restores manifest and re-shows ALL download controls
+  authenticated = true;
+  h.retryButton.dispatchClick();
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'packaged');
+  assert.equal(h.body.children.length, 2);
+  assert.equal(h.detailLink.hidden, false);
+  assert.equal(h.historyDownloadRev1.hidden, false);
+  assert.equal(h.historyDownloadRev2.hidden, false);
+
+  // Case E: Clicking Download ZIP after session expiry (401) clears rendered manifest & hides all download controls
+  authenticated = false;
+  h.detailLink.dispatchClick();
+  await flush();
+  assert.equal(h.root.dataset.packageState, 'error');
+  assert.equal(h.body.children.length, 0);
+  assert.equal(h.detailLink.hidden, true);
+  assert.equal(h.historyDownloadRev1.hidden, true);
+  assert.equal(h.historyDownloadRev2.hidden, true);
+  assert.match(h.feedback.textContent, /Sign in is required/);
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    completed = subprocess.run(
+        [node, "-e", script, str(_SCRIPT_PATH)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
