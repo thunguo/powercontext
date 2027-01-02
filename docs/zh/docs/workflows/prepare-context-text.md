@@ -59,47 +59,57 @@ mv "$tmp_context" context.md
 
 如需统计哪些原子记忆（Atomic Memory）在多次请求中被重复选中，以及它们在已选原子记忆 `rendered_bytes` 中的占比，可将 `POST /v1/context/prepare`（设置 `"include_receipt": true`）或授权的准备诊断导出（`receipt_payload`）按每条请求一行保存为 JSONL，再用 `evaluation/memory/receipt_selection_report/` 下的离线工具生成报告。
 
-使用 `jq` 将 `POST /v1/context/prepare` 响应投影为不含正文的 JSONL 行：
+使用 `jq` 将 `POST /v1/context/prepare` 响应（兼容标准 `.receipt`、启用复用时的 `.context.receipt` 以及顶层回执对象）投影为不含正文的 JSONL 行；非原子记忆条目替换为最小占位标记，在不复制忽略字段的前提下保留被忽略条数统计：
 
 ```bash
 SCOPE_ID="project:demo"
 curl --fail-with-body -sS http://127.0.0.1:8000/v1/context/prepare \
   -H 'Content-Type: application/json' --data-binary @prepare.json \
-  | jq -c --arg scope_id "$SCOPE_ID" '{
-      scope_id: $scope_id,
-      receipt: (
-        if .receipt == null then null
+  | jq -c --arg scope_id "$SCOPE_ID" '
+      (.context.receipt // .receipt // (if has("receipt_id") then . else null end)) as $r
+      | {
+          scope_id: $scope_id,
+          receipt: (
+            if $r == null then null
+            else {
+              receipt_id: $r.receipt_id,
+              selected: [
+                ($r.selected // [])[]
+                | if .kind == "atomic-memory" then
+                    {kind, artifact_address, rendered_bytes, truncated}
+                  else
+                    {kind: "non-atomic"}
+                  end
+              ]
+            }
+            end
+          )
+        }' >> window1.jsonl
+```
+
+若输入来自授权的准备诊断 JSONL 导出（包含 `scope_id` 以及 `receipt_payload`、`context.receipt` 或 `receipt`），可按如下方式投影：
+
+```bash
+jq -c '
+  (.receipt_payload // .context.receipt // .receipt) as $r
+  | {
+      scope_id,
+      receipt_payload: (
+        if $r == null then null
         else {
-          receipt_id: .receipt.receipt_id,
+          receipt_id: $r.receipt_id,
           selected: [
-            .receipt.selected[]
-            | select(.kind == "atomic-memory")
-            | {kind, artifact_address, rendered_bytes, truncated}
+            ($r.selected // [])[]
+            | if .kind == "atomic-memory" then
+                {kind, artifact_address, rendered_bytes, truncated}
+              else
+                {kind: "non-atomic"}
+              end
           ]
         }
         end
       )
-    }' >> window1.jsonl
-```
-
-若输入来自授权的准备诊断 JSONL 导出（包含 `scope_id` 和 `receipt_payload`），可按如下方式投影：
-
-```bash
-jq -c '{
-  scope_id,
-  receipt_payload: (
-    if .receipt_payload == null then null
-    else {
-      receipt_id: .receipt_payload.receipt_id,
-      selected: [
-        .receipt_payload.selected[]
-        | select(.kind == "atomic-memory")
-        | {kind, artifact_address, rendered_bytes, truncated}
-      ]
-    }
-    end
-  )
-}' diagnostics.jsonl > window1.jsonl
+    }' diagnostics.jsonl > window1.jsonl
 ```
 
 针对同一请求 Scope 的 1 个或 2 个观测窗口离线生成报告（无需连接实时 Server、数据库或模型凭据）：

@@ -266,7 +266,10 @@ def _fmt_delta_bytes(value: int) -> str:
 def _fmt_delta_pp(value: float | None) -> str:
     if value is None:
         return "unavailable"
-    return "0.0 pp" if abs(value) < 0.05 else f"{value:+.1f} pp"
+    formatted = f"{value:+.1f}"
+    if formatted in {"+0.0", "-0.0"}:
+        return "0.0 pp"
+    return f"{formatted} pp"
 
 
 def _fmt_aliases(aliases: Sequence[str]) -> str:

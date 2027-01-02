@@ -72,47 +72,60 @@ To summarize which Atomic Memories appear repeatedly across requests and what sh
 or from an authorized prepare-diagnostics export (`receipt_payload`), then run the offline report tool under
 `evaluation/memory/receipt_selection_report/`.
 
-Project a `POST /v1/context/prepare` response to one content-free JSONL row with `jq`:
+Project a `POST /v1/context/prepare` response (standard `.receipt`, reuse-enabled `.context.receipt`, or a bare
+receipt object) to one content-free JSONL row with `jq`, replacing non-atomic selections with a minimal marker to
+preserve the ignored-selection count without copying ignored fields:
 
 ```bash
 SCOPE_ID="project:demo"
 curl --fail-with-body -sS http://127.0.0.1:8000/v1/context/prepare \
   -H 'Content-Type: application/json' --data-binary @prepare.json \
-  | jq -c --arg scope_id "$SCOPE_ID" '{
-      scope_id: $scope_id,
-      receipt: (
-        if .receipt == null then null
+  | jq -c --arg scope_id "$SCOPE_ID" '
+      (.context.receipt // .receipt // (if has("receipt_id") then . else null end)) as $r
+      | {
+          scope_id: $scope_id,
+          receipt: (
+            if $r == null then null
+            else {
+              receipt_id: $r.receipt_id,
+              selected: [
+                ($r.selected // [])[]
+                | if .kind == "atomic-memory" then
+                    {kind, artifact_address, rendered_bytes, truncated}
+                  else
+                    {kind: "non-atomic"}
+                  end
+              ]
+            }
+            end
+          )
+        }' >> window1.jsonl
+```
+
+For an authorized prepare-diagnostics JSONL export (`scope_id` with `receipt_payload`, `context.receipt`, or
+`receipt`), project each row with:
+
+```bash
+jq -c '
+  (.receipt_payload // .context.receipt // .receipt) as $r
+  | {
+      scope_id,
+      receipt_payload: (
+        if $r == null then null
         else {
-          receipt_id: .receipt.receipt_id,
+          receipt_id: $r.receipt_id,
           selected: [
-            .receipt.selected[]
-            | select(.kind == "atomic-memory")
-            | {kind, artifact_address, rendered_bytes, truncated}
+            ($r.selected // [])[]
+            | if .kind == "atomic-memory" then
+                {kind, artifact_address, rendered_bytes, truncated}
+              else
+                {kind: "non-atomic"}
+              end
           ]
         }
         end
       )
-    }' >> window1.jsonl
-```
-
-For an authorized prepare-diagnostics JSONL export (`scope_id` and `receipt_payload`), project each row with:
-
-```bash
-jq -c '{
-  scope_id,
-  receipt_payload: (
-    if .receipt_payload == null then null
-    else {
-      receipt_id: .receipt_payload.receipt_id,
-      selected: [
-        .receipt_payload.selected[]
-        | select(.kind == "atomic-memory")
-        | {kind, artifact_address, rendered_bytes, truncated}
-      ]
-    }
-    end
-  )
-}' diagnostics.jsonl > window1.jsonl
+    }' diagnostics.jsonl > window1.jsonl
 ```
 
 Run the offline report for one or two observation windows of the same request Scope (no live Server, database, or

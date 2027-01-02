@@ -31,11 +31,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if __package__ in {None, ""}:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from evaluation.memory.receipt_selection_report.analyze import (  # noqa: E402
-    ReceiptReportError,
-    analyze_windows,
-    load_window,
-)
+from evaluation.memory.receipt_selection_report.analyze import analyze_windows  # noqa: E402
+from evaluation.memory.receipt_selection_report.reader import ReceiptReportError, load_window  # noqa: E402
 from evaluation.memory.receipt_selection_report.report import (  # noqa: E402
     render_json,
     render_markdown,

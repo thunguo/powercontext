@@ -12,62 +12,44 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Parse, validate, deduplicate, anonymize, and compare Atomic Memory prepare receipts."""
+"""Anonymize, count, rank, and compare Atomic Memory prepare receipt windows."""
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Literal, TypeGuard
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Literal
 
-ATOMIC_MEMORY_KIND = "atomic-memory"
+from .reader import (
+    ATOMIC_MEMORY_KIND,
+    AtomicSelection,
+    LoadedWindow,
+    NormalizedReceipt,
+    ReceiptReportError,
+    _is_strict_int,
+    load_window,
+)
+
 Presence = Literal["both", "window1_only", "window2_only"]
 
-
-class ReceiptReportError(ValueError):
-    """Privacy-safe input or validation error. Messages never include raw payloads, IDs, or digests."""
-
-    @classmethod
-    def for_window(cls, label: str, reason: str) -> ReceiptReportError:
-        return cls(f"{label}: {reason}")
-
-    @classmethod
-    def for_line(cls, label: str, line_number: int, reason: str) -> ReceiptReportError:
-        return cls(f"{label} line {line_number}: {reason}")
-
-    @classmethod
-    def invalid_top_n(cls) -> ReceiptReportError:
-        return cls("top_n must be a positive integer")
-
-
-@dataclass(frozen=True)
-class AtomicSelection:
-    source_scope_id: str
-    artifact_id: str
-    revision: int
-    rendered_bytes: int
-    truncated: bool
-
-
-@dataclass(frozen=True)
-class NormalizedReceipt:
-    receipt_id: str
-    request_scope_id: str
-    atomic_selections: tuple[AtomicSelection, ...]
-    ignored_non_atomic_count: int
-
-
-@dataclass(frozen=True)
-class LoadedWindow:
-    label: str
-    request_scope_id: str
-    total_rows: int
-    missing_receipt_rows: int
-    duplicate_receipt_rows: int
-    receipts: tuple[NormalizedReceipt, ...]
+__all__ = [
+    "ATOMIC_MEMORY_KIND",
+    "AtomicSelection",
+    "LoadedWindow",
+    "MemoryComparison",
+    "MemoryStats",
+    "NormalizedReceipt",
+    "Presence",
+    "ReceiptReportError",
+    "RevisionComparison",
+    "RevisionStats",
+    "SelectionReport",
+    "WindowComparison",
+    "WindowReport",
+    "analyze_windows",
+    "load_window",
+]
 
 
 @dataclass(frozen=True)
@@ -189,48 +171,22 @@ class SelectionReport:
     comparison: WindowComparison | None
 
 
-def load_window(path: Path, *, label: str = "window1") -> LoadedWindow:
-    """Read and validate one observation window JSONL file without echoing sensitive payloads."""
-    window_scope_id: str | None = None
-    total_rows = 0
-    missing_receipt_rows = 0
-    duplicate_receipt_rows = 0
-    seen_receipts: dict[str, tuple[int, tuple[Any, ...]]] = {}
-    receipts: list[NormalizedReceipt] = []
-
-    for line_number, raw_line in _iter_jsonl_lines(path, label=label):
-        total_rows = line_number
-        scope_id, parsed_receipt, canonical_selected = _parse_row(raw_line, label=label, line_number=line_number)
-        window_scope_id = _check_window_scope(window_scope_id, scope_id, label=label, line_number=line_number)
-
-        if parsed_receipt is None:
-            missing_receipt_rows += 1
-            continue
-
-        is_duplicate = _register_receipt(
-            seen_receipts,
-            parsed_receipt.receipt_id,
-            (scope_id, canonical_selected),
-            label=label,
-            line_number=line_number,
-        )
-        if is_duplicate:
-            duplicate_receipt_rows += 1
-            continue
-        receipts.append(parsed_receipt)
-
-    if total_rows == 0:
-        raise ReceiptReportError.for_window(label, "input file contains no JSONL records")
-
-    assert window_scope_id is not None  # noqa: S101 - non-empty lines always set scope_id
-    return LoadedWindow(
-        label=label,
-        request_scope_id=window_scope_id,
-        total_rows=total_rows,
-        missing_receipt_rows=missing_receipt_rows,
-        duplicate_receipt_rows=duplicate_receipt_rows,
-        receipts=tuple(receipts),
-    )
+@dataclass
+class _WindowCounters:
+    empty_selection_requests: int = 0
+    ignored_non_atomic: int = 0
+    total_atomic_selections: int = 0
+    total_truncated_selections: int = 0
+    total_rendered_bytes: int = 0
+    mem_selections: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    mem_requests: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    mem_bytes: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    mem_truncated: dict[tuple[str, str], int] = field(default_factory=lambda: defaultdict(int))
+    rev_selections: dict[tuple[str, str, int], int] = field(default_factory=lambda: defaultdict(int))
+    rev_requests: dict[tuple[str, str, int], int] = field(default_factory=lambda: defaultdict(int))
+    rev_bytes: dict[tuple[str, str, int], int] = field(default_factory=lambda: defaultdict(int))
+    rev_truncated: dict[tuple[str, str, int], int] = field(default_factory=lambda: defaultdict(int))
+    mem_revisions: dict[tuple[str, str], set[int]] = field(default_factory=lambda: defaultdict(set))
 
 
 def analyze_windows(
@@ -281,238 +237,6 @@ def analyze_windows(
     )
 
 
-def _iter_jsonl_lines(path: Path, *, label: str) -> Iterator[tuple[int, str]]:
-    try:
-        handle = path.open("rb")
-    except OSError as exc:
-        raise ReceiptReportError.for_window(label, "input file could not be read") from exc
-
-    with handle:
-        line_number = 0
-        while True:
-            try:
-                raw_bytes = handle.readline()
-            except OSError as exc:
-                raise ReceiptReportError.for_window(label, "input file could not be read") from exc
-            if not raw_bytes:
-                break
-            line_number += 1
-            try:
-                line = raw_bytes.removesuffix(b"\n").removesuffix(b"\r").decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ReceiptReportError.for_line(label, line_number, "line is not valid UTF-8") from exc
-            yield line_number, line
-
-
-def _check_window_scope(current: str | None, scope_id: str, *, label: str, line_number: int) -> str:
-    if current is None:
-        return scope_id
-    if scope_id != current:
-        raise ReceiptReportError.for_line(label, line_number, "multiple request scopes in one window are not supported")
-    return current
-
-
-def _register_receipt(
-    seen_receipts: dict[str, tuple[int, tuple[Any, ...]]],
-    receipt_id: str,
-    canonical_record: tuple[Any, ...],
-    *,
-    label: str,
-    line_number: int,
-) -> bool:
-    previous = seen_receipts.get(receipt_id)
-    if previous is None:
-        seen_receipts[receipt_id] = (line_number, canonical_record)
-        return False
-    first_line, previous_canonical = previous
-    if previous_canonical != canonical_record:
-        raise ReceiptReportError.for_line(
-            label,
-            line_number,
-            f"conflicting duplicate receipt_id (first seen on line {first_line})",
-        )
-    return True
-
-
-def _parse_row(
-    raw_line: str,
-    *,
-    label: str,
-    line_number: int,
-) -> tuple[str, NormalizedReceipt | None, tuple[Any, ...]]:
-    row = _decode_json_object(raw_line, label=label, line_number=line_number)
-    scope_id = row.get("scope_id")
-    if not _is_non_empty_str(scope_id):
-        raise ReceiptReportError.for_line(label, line_number, "missing or invalid scope_id")
-
-    raw_receipt = _extract_raw_receipt(row, label=label, line_number=line_number)
-    if raw_receipt is None:
-        return scope_id, None, ()
-
-    receipt_id = raw_receipt.get("receipt_id")
-    if not _is_non_empty_str(receipt_id):
-        raise ReceiptReportError.for_line(label, line_number, "missing or invalid receipt_id")
-
-    selected = raw_receipt.get("selected")
-    if not isinstance(selected, list):
-        raise ReceiptReportError.for_line(label, line_number, "missing or invalid selected list")
-
-    atomic_selections, canonical_items, ignored_non_atomic = _parse_selected_items(
-        selected,
-        label=label,
-        line_number=line_number,
-    )
-    return (
-        scope_id,
-        NormalizedReceipt(
-            receipt_id=receipt_id,
-            request_scope_id=scope_id,
-            atomic_selections=atomic_selections,
-            ignored_non_atomic_count=ignored_non_atomic,
-        ),
-        canonical_items,
-    )
-
-
-def _decode_json_object(raw_line: str, *, label: str, line_number: int) -> Mapping[str, Any]:
-    if not raw_line.strip():
-        raise ReceiptReportError.for_line(label, line_number, "empty line is not a valid JSON object")
-    try:
-        row = json.loads(raw_line)
-    except json.JSONDecodeError as exc:
-        raise ReceiptReportError.for_line(label, line_number, "malformed JSON") from exc
-    if not isinstance(row, dict):
-        raise ReceiptReportError.for_line(label, line_number, "expected a JSON object")
-    return row
-
-
-def _extract_raw_receipt(row: Mapping[str, Any], *, label: str, line_number: int) -> Mapping[str, Any] | None:
-    has_receipt = "receipt" in row
-    has_receipt_payload = "receipt_payload" in row
-    if has_receipt and has_receipt_payload:
-        raise ReceiptReportError.for_line(label, line_number, "row cannot contain both receipt and receipt_payload")
-    if not has_receipt and not has_receipt_payload:
-        return None
-    raw_receipt = row["receipt"] if has_receipt else row["receipt_payload"]
-    if raw_receipt is None:
-        return None
-    if not isinstance(raw_receipt, dict):
-        raise ReceiptReportError.for_line(label, line_number, "receipt must be a JSON object or null")
-    return raw_receipt
-
-
-def _parse_selected_items(
-    selected: list[Any],
-    *,
-    label: str,
-    line_number: int,
-) -> tuple[tuple[AtomicSelection, ...], tuple[Any, ...], int]:
-    atomic_selections: list[AtomicSelection] = []
-    canonical_items: list[Any] = []
-    ignored_non_atomic = 0
-
-    for idx, item in enumerate(selected):
-        if not isinstance(item, dict):
-            raise ReceiptReportError.for_line(label, line_number, f"selected item {idx} must be a JSON object")
-        kind = item.get("kind")
-        if not _is_non_empty_str(kind):
-            raise ReceiptReportError.for_line(label, line_number, f"selected item {idx} has missing or invalid kind")
-        if kind != ATOMIC_MEMORY_KIND:
-            ignored_non_atomic += 1
-            canonical_items.append(("other", kind, json.dumps(item, sort_keys=True, separators=(",", ":"))))
-            continue
-
-        selection = _parse_atomic_selection(item, label=label, line_number=line_number, index=idx)
-        atomic_selections.append(selection)
-        canonical_items.append((
-            ATOMIC_MEMORY_KIND,
-            selection.source_scope_id,
-            selection.artifact_id,
-            selection.revision,
-            selection.rendered_bytes,
-            selection.truncated,
-        ))
-
-    return tuple(atomic_selections), tuple(canonical_items), ignored_non_atomic
-
-
-def _parse_atomic_selection(
-    item: Mapping[str, Any],
-    *,
-    label: str,
-    line_number: int,
-    index: int,
-) -> AtomicSelection:
-    source_scope_id, artifact_id, revision = _parse_atomic_address(
-        item.get("artifact_address"),
-        label=label,
-        line_number=line_number,
-        index=index,
-    )
-
-    rendered_bytes = item.get("rendered_bytes")
-    if not _is_strict_int(rendered_bytes) or rendered_bytes < 0:
-        raise ReceiptReportError.for_line(label, line_number, f"selected item {index} has invalid rendered_bytes")
-
-    truncated = item.get("truncated")
-    if not isinstance(truncated, bool):
-        raise ReceiptReportError.for_line(label, line_number, f"selected item {index} has missing or invalid truncated")
-
-    return AtomicSelection(
-        source_scope_id=source_scope_id,
-        artifact_id=artifact_id,
-        revision=revision,
-        rendered_bytes=rendered_bytes,
-        truncated=truncated,
-    )
-
-
-def _parse_atomic_address(
-    address: Any,
-    *,
-    label: str,
-    line_number: int,
-    index: int,
-) -> tuple[str, str, int]:
-    if not isinstance(address, dict):
-        raise ReceiptReportError.for_line(
-            label,
-            line_number,
-            f"selected item {index} has missing or invalid artifact_address",
-        )
-
-    source_scope_id = address.get("scope_id")
-    if not _is_non_empty_str(source_scope_id):
-        raise ReceiptReportError.for_line(
-            label,
-            line_number,
-            f"selected item {index} has missing or invalid artifact_address.scope_id",
-        )
-
-    artifact = address.get("artifact")
-    if not isinstance(artifact, dict):
-        raise ReceiptReportError.for_line(
-            label,
-            line_number,
-            f"selected item {index} has missing or invalid artifact_address.artifact",
-        )
-
-    if "family" in artifact and artifact["family"] != ATOMIC_MEMORY_KIND:
-        raise ReceiptReportError.for_line(label, line_number, f"selected item {index} has mismatched artifact family")
-
-    artifact_id = artifact.get("artifact_id")
-    if not _is_non_empty_str(artifact_id):
-        raise ReceiptReportError.for_line(
-            label, line_number, f"selected item {index} has missing or invalid artifact_id"
-        )
-
-    revision = artifact.get("revision")
-    if not _is_strict_int(revision) or revision < 1:
-        raise ReceiptReportError.for_line(label, line_number, f"selected item {index} has invalid revision")
-
-    return source_scope_id, artifact_id, revision
-
-
 def _assign_aliases(
     request_scope_id: str,
     windows: tuple[LoadedWindow, ...],
@@ -556,6 +280,47 @@ def _assign_aliases(
     return scope_aliases, observed_source_scopes, memory_aliases, memory_order
 
 
+def _count_window(window: LoadedWindow) -> _WindowCounters:
+    counters = _WindowCounters()
+    for receipt in window.receipts:
+        counters.ignored_non_atomic += receipt.ignored_non_atomic_count
+        if not receipt.atomic_selections:
+            counters.empty_selection_requests += 1
+            continue
+
+        seen_memories_in_request: set[tuple[str, str]] = set()
+        seen_revisions_in_request: set[tuple[str, str, int]] = set()
+
+        for sel in receipt.atomic_selections:
+            counters.total_atomic_selections += 1
+            counters.total_rendered_bytes += sel.rendered_bytes
+            if sel.truncated:
+                counters.total_truncated_selections += 1
+
+            mem_key = (sel.source_scope_id, sel.artifact_id)
+            rev_key = (sel.source_scope_id, sel.artifact_id, sel.revision)
+
+            counters.mem_selections[mem_key] += 1
+            counters.mem_bytes[mem_key] += sel.rendered_bytes
+            if sel.truncated:
+                counters.mem_truncated[mem_key] += 1
+            seen_memories_in_request.add(mem_key)
+
+            counters.rev_selections[rev_key] += 1
+            counters.rev_bytes[rev_key] += sel.rendered_bytes
+            if sel.truncated:
+                counters.rev_truncated[rev_key] += 1
+            seen_revisions_in_request.add(rev_key)
+            counters.mem_revisions[mem_key].add(sel.revision)
+
+        for mem_key in seen_memories_in_request:
+            counters.mem_requests[mem_key] += 1
+        for rev_key in seen_revisions_in_request:
+            counters.rev_requests[rev_key] += 1
+
+    return counters
+
+
 def _summarize_window(
     window: LoadedWindow,
     *,
@@ -564,84 +329,32 @@ def _summarize_window(
     memory_order: dict[str, int],
     top_n: int,
 ) -> WindowReport:
-    empty_selection_requests = 0
-    ignored_non_atomic = 0
-    total_atomic_selections = 0
-    total_truncated_selections = 0
-    total_rendered_bytes = 0
+    counters = _count_window(window)
+    total_bytes = counters.total_rendered_bytes
 
-    mem_selections: dict[tuple[str, str], int] = defaultdict(int)
-    mem_requests: dict[tuple[str, str], int] = defaultdict(int)
-    mem_bytes: dict[tuple[str, str], int] = defaultdict(int)
-    mem_truncated: dict[tuple[str, str], int] = defaultdict(int)
-
-    rev_selections: dict[tuple[str, str, int], int] = defaultdict(int)
-    rev_requests: dict[tuple[str, str, int], int] = defaultdict(int)
-    rev_bytes: dict[tuple[str, str, int], int] = defaultdict(int)
-    rev_truncated: dict[tuple[str, str, int], int] = defaultdict(int)
-    mem_revisions: dict[tuple[str, str], set[int]] = defaultdict(set)
-
-    for receipt in window.receipts:
-        ignored_non_atomic += receipt.ignored_non_atomic_count
-        if not receipt.atomic_selections:
-            empty_selection_requests += 1
-            continue
-
-        seen_memories_in_request: set[tuple[str, str]] = set()
-        seen_revisions_in_request: set[tuple[str, str, int]] = set()
-
-        for sel in receipt.atomic_selections:
-            total_atomic_selections += 1
-            total_rendered_bytes += sel.rendered_bytes
-            if sel.truncated:
-                total_truncated_selections += 1
-
-            mem_key = (sel.source_scope_id, sel.artifact_id)
-            rev_key = (sel.source_scope_id, sel.artifact_id, sel.revision)
-
-            mem_selections[mem_key] += 1
-            mem_bytes[mem_key] += sel.rendered_bytes
-            if sel.truncated:
-                mem_truncated[mem_key] += 1
-            seen_memories_in_request.add(mem_key)
-
-            rev_selections[rev_key] += 1
-            rev_bytes[rev_key] += sel.rendered_bytes
-            if sel.truncated:
-                rev_truncated[rev_key] += 1
-            seen_revisions_in_request.add(rev_key)
-            mem_revisions[mem_key].add(sel.revision)
-
-        for mem_key in seen_memories_in_request:
-            mem_requests[mem_key] += 1
-        for rev_key in seen_revisions_in_request:
-            rev_requests[rev_key] += 1
-
-    memories: list[MemoryStats] = []
-    for mem_key in mem_selections:
-        revisions = tuple(
-            RevisionStats(
-                revision=rev,
-                selections=rev_selections[(mem_key[0], mem_key[1], rev)],
-                distinct_requests=rev_requests[(mem_key[0], mem_key[1], rev)],
-                rendered_bytes=rev_bytes[(mem_key[0], mem_key[1], rev)],
-                truncated_selections=rev_truncated[(mem_key[0], mem_key[1], rev)],
-                byte_share_pct=_share_pct(rev_bytes[(mem_key[0], mem_key[1], rev)], total_rendered_bytes),
-            )
-            for rev in sorted(mem_revisions[mem_key])
+    memories = [
+        MemoryStats(
+            memory_alias=memory_aliases[mem_key],
+            source_scope=scope_aliases[mem_key[0]],
+            selections=counters.mem_selections[mem_key],
+            distinct_requests=counters.mem_requests[mem_key],
+            rendered_bytes=counters.mem_bytes[mem_key],
+            truncated_selections=counters.mem_truncated[mem_key],
+            byte_share_pct=_share_pct(counters.mem_bytes[mem_key], total_bytes),
+            revisions=tuple(
+                RevisionStats(
+                    revision=rev,
+                    selections=counters.rev_selections[(mem_key[0], mem_key[1], rev)],
+                    distinct_requests=counters.rev_requests[(mem_key[0], mem_key[1], rev)],
+                    rendered_bytes=counters.rev_bytes[(mem_key[0], mem_key[1], rev)],
+                    truncated_selections=counters.rev_truncated[(mem_key[0], mem_key[1], rev)],
+                    byte_share_pct=_share_pct(counters.rev_bytes[(mem_key[0], mem_key[1], rev)], total_bytes),
+                )
+                for rev in sorted(counters.mem_revisions[mem_key])
+            ),
         )
-        memories.append(
-            MemoryStats(
-                memory_alias=memory_aliases[mem_key],
-                source_scope=scope_aliases[mem_key[0]],
-                selections=mem_selections[mem_key],
-                distinct_requests=mem_requests[mem_key],
-                rendered_bytes=mem_bytes[mem_key],
-                truncated_selections=mem_truncated[mem_key],
-                byte_share_pct=_share_pct(mem_bytes[mem_key], total_rendered_bytes),
-                revisions=revisions,
-            )
-        )
+        for mem_key in counters.mem_selections
+    ]
 
     by_byte_share = tuple(
         sorted(
@@ -671,14 +384,14 @@ def _summarize_window(
         request_scope=scope_aliases[window.request_scope_id],
         total_rows=window.total_rows,
         measured_requests=len(window.receipts),
-        empty_selection_requests=empty_selection_requests,
+        empty_selection_requests=counters.empty_selection_requests,
         missing_receipt_rows=window.missing_receipt_rows,
         duplicate_receipt_rows=window.duplicate_receipt_rows,
-        ignored_non_atomic_selections=ignored_non_atomic,
-        total_atomic_selections=total_atomic_selections,
-        total_truncated_selections=total_truncated_selections,
-        total_rendered_bytes=total_rendered_bytes,
-        byte_share_available=total_rendered_bytes > 0,
+        ignored_non_atomic_selections=counters.ignored_non_atomic,
+        total_atomic_selections=counters.total_atomic_selections,
+        total_truncated_selections=counters.total_truncated_selections,
+        total_rendered_bytes=total_bytes,
+        byte_share_available=total_bytes > 0,
         distinct_memories=len(by_byte_share),
         top_n=top_n,
         top_by_selection_count=by_selection_count[:top_n],
@@ -830,18 +543,10 @@ def _compare_revision(
 def _share_pct(rendered_bytes: int, total_rendered_bytes: int) -> float | None:
     if total_rendered_bytes <= 0:
         return None
-    return round((rendered_bytes * 100.0) / total_rendered_bytes, 4)
+    return float(Fraction(rendered_bytes * 100, total_rendered_bytes))
 
 
 def _delta_share_pp(w1_bytes: int, w1_total: int, w2_bytes: int, w2_total: int) -> float | None:
     if w1_total <= 0 or w2_total <= 0:
         return None
-    return round(((w2_bytes * 100.0) / w2_total) - ((w1_bytes * 100.0) / w1_total), 4)
-
-
-def _is_non_empty_str(value: Any) -> TypeGuard[str]:
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _is_strict_int(value: Any) -> TypeGuard[int]:
-    return isinstance(value, int) and not isinstance(value, bool)
+    return float((Fraction(w2_bytes, w2_total) - Fraction(w1_bytes, w1_total)) * 100)

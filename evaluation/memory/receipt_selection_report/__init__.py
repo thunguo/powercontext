@@ -17,18 +17,20 @@
 from __future__ import annotations
 
 from .analyze import (
-    AtomicSelection,
-    LoadedWindow,
     MemoryComparison,
     MemoryStats,
-    NormalizedReceipt,
-    ReceiptReportError,
     RevisionComparison,
     RevisionStats,
     SelectionReport,
     WindowComparison,
     WindowReport,
     analyze_windows,
+)
+from .reader import (
+    AtomicSelection,
+    LoadedWindow,
+    NormalizedReceipt,
+    ReceiptReportError,
     load_window,
 )
 from .report import NON_CLAIMS, REPORT_SCHEMA_VERSION, render_json, render_markdown, report_payload, write_reports

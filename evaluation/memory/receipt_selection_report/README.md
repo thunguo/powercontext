@@ -31,55 +31,68 @@ uv run --locked pytest tests/evaluation/test_receipt_selection_report.py -q
 
 ## Collect JSONL windows
 
-Each input file is UTF-8 JSONL with one JSON object per line for a single request Scope (`scope_id`). Two row shapes
-are accepted:
+Each input file is UTF-8 JSONL with one JSON object per line for a single request Scope (`scope_id`). Receipt rows
+from standard `POST /v1/context/prepare` (`receipt`), reuse-enabled `POST /v1/context/prepare` (`context.receipt`),
+and authorized prepare-diagnostics exports (`receipt_payload`) are accepted:
 
-1. Direct `POST /v1/context/prepare` (`"include_receipt": true`) output projected with `jq`:
+1. Direct `POST /v1/context/prepare` (`"include_receipt": true`, with or without `"include_reuse": true`) or bare
+   receipt output projected with `jq`:
 
 ```bash
 SCOPE_ID="project:demo"
 curl --fail-with-body -sS http://127.0.0.1:8000/v1/context/prepare \
   -H 'Content-Type: application/json' --data-binary @prepare.json \
-  | jq -c --arg scope_id "$SCOPE_ID" '{
-      scope_id: $scope_id,
-      receipt: (
-        if .receipt == null then null
+  | jq -c --arg scope_id "$SCOPE_ID" '
+      (.context.receipt // .receipt // (if has("receipt_id") then . else null end)) as $r
+      | {
+          scope_id: $scope_id,
+          receipt: (
+            if $r == null then null
+            else {
+              receipt_id: $r.receipt_id,
+              selected: [
+                ($r.selected // [])[]
+                | if .kind == "atomic-memory" then
+                    {kind, artifact_address, rendered_bytes, truncated}
+                  else
+                    {kind: "non-atomic"}
+                  end
+              ]
+            }
+            end
+          )
+        }' >> window1.jsonl
+```
+
+2. Projection of an authorized prepare-diagnostics JSONL export (`scope_id` with `receipt_payload`, `context.receipt`,
+   or `receipt`):
+
+```bash
+jq -c '
+  (.receipt_payload // .context.receipt // .receipt) as $r
+  | {
+      scope_id,
+      receipt_payload: (
+        if $r == null then null
         else {
-          receipt_id: .receipt.receipt_id,
+          receipt_id: $r.receipt_id,
           selected: [
-            .receipt.selected[]
-            | select(.kind == "atomic-memory")
-            | {kind, artifact_address, rendered_bytes, truncated}
+            ($r.selected // [])[]
+            | if .kind == "atomic-memory" then
+                {kind, artifact_address, rendered_bytes, truncated}
+              else
+                {kind: "non-atomic"}
+              end
           ]
         }
         end
       )
-    }' >> window1.jsonl
+    }' diagnostics.jsonl > window1.jsonl
 ```
 
-2. Projection of an authorized prepare-diagnostics JSONL export (`scope_id` and `receipt_payload`):
-
-```bash
-jq -c '{
-  scope_id,
-  receipt_payload: (
-    if .receipt_payload == null then null
-    else {
-      receipt_id: .receipt_payload.receipt_id,
-      selected: [
-        .receipt_payload.selected[]
-        | select(.kind == "atomic-memory")
-        | {kind, artifact_address, rendered_bytes, truncated}
-      ]
-    }
-    end
-  )
-}' diagnostics.jsonl > window1.jsonl
-```
-
-Both `{"scope_id": "...", "receipt": {...}}` and `{"scope_id": "...", "receipt_payload": {...}}` are accepted directly;
-the `jq` projections above also strip queries, prepared content, digests, and non-atomic-memory entries before saving
-to disk.
+Direct rows carrying `receipt`, `context.receipt`, or `receipt_payload` are also accepted as-is; the `jq` projections
+above strip queries, prepared content, digests, and ignored non-atomic fields before saving to disk while keeping a
+minimal `{"kind": "non-atomic"}` marker so `ignored_non_atomic_selections` remains accurate.
 
 ## Rules and output
 

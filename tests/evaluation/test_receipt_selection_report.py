@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import shutil
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -41,7 +44,8 @@ from powercontext.http import CreateScopeRequest, RememberMemoryRequest, Replace
 from powercontext.server.factory import create_server_app
 from powercontext.server.settings import McpConfig, MetricsConfig, ServerSettings
 
-_FIXTURES = Path(__file__).resolve().parents[2] / "evaluation" / "memory" / "receipt_selection_report" / "fixtures"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_FIXTURES = _REPO_ROOT / "evaluation" / "memory" / "receipt_selection_report" / "fixtures"
 
 
 def _atomic_item(
@@ -958,3 +962,400 @@ def test_real_local_server_prepare_receipts_end_to_end(tmp_path: Path) -> None:
         "zzzznonexistentquerytoken999",
     ]:
         assert secret not in combined
+
+
+def test_unrounded_byte_share_and_percentage_point_deltas(tmp_path: Path) -> None:
+    scope = "project:exact-shares"
+    # W1: mem-1 = 100/300 (33.3333...%), mem-2 = 200/300 (66.6666...%).
+    # W2: mem-1 = 200/300 (66.6666...%), mem-2 = 100/300 (33.3333...%).
+    w1 = _write_jsonl(
+        tmp_path / "w1.jsonl",
+        [
+            {
+                "scope_id": scope,
+                "receipt": {
+                    "receipt_id": "r1",
+                    "selected": [
+                        _atomic_item(scope, "mem-1", 1, 100),
+                        _atomic_item(scope, "mem-2", 1, 200),
+                    ],
+                },
+            }
+        ],
+    )
+    w2 = _write_jsonl(
+        tmp_path / "w2.jsonl",
+        [
+            {
+                "scope_id": scope,
+                "receipt": {
+                    "receipt_id": "r2",
+                    "selected": [
+                        _atomic_item(scope, "mem-1", 1, 200),
+                        _atomic_item(scope, "mem-2", 1, 100),
+                    ],
+                },
+            }
+        ],
+    )
+
+    report = analyze_windows(load_window(w1, label="window1"), load_window(w2, label="window2"))
+    payload = report_payload(report)
+    md = render_markdown(report)
+
+    assert report.comparison is not None
+    by_w1_bytes = {entry["window1_rendered_bytes"]: entry for entry in payload["comparison"]["entries"]}
+    gainer = by_w1_bytes[100]
+    loser = by_w1_bytes[200]
+
+    # JSON preserves unrounded rational-backed IEEE-754 floats (not 4-decimal rounded 33.3333 / 66.6667).
+    assert gainer["window1_byte_share_pct"] == pytest.approx(100.0 / 3.0, rel=0, abs=1e-12)
+    assert gainer["window2_byte_share_pct"] == pytest.approx(200.0 / 3.0, rel=0, abs=1e-12)
+    assert gainer["delta_byte_share_pp"] == pytest.approx(100.0 / 3.0, rel=0, abs=1e-12)
+    assert loser["delta_byte_share_pp"] == pytest.approx(-100.0 / 3.0, rel=0, abs=1e-12)
+
+    # Markdown computes delta from unrounded shares (+33.3 pp / -33.3 pp), not 66.7 - 33.3 = +33.4 pp.
+    assert "33.3%" in md
+    assert "66.7%" in md
+    assert "+33.3 pp" in md
+    assert "-33.3 pp" in md
+    assert "+33.4 pp" not in md
+    assert "-33.4 pp" not in md
+
+    # Equal ratios across different totals (100/300 vs 200/600) yield exact 0.0 pp without float drift.
+    w2_equal_ratio = _write_jsonl(
+        tmp_path / "w2-equal.jsonl",
+        [
+            {
+                "scope_id": scope,
+                "receipt": {
+                    "receipt_id": "r3",
+                    "selected": [
+                        _atomic_item(scope, "mem-1", 1, 200),
+                        _atomic_item(scope, "mem-2", 1, 400),
+                    ],
+                },
+            }
+        ],
+    )
+    equal_report = analyze_windows(load_window(w1, label="window1"), load_window(w2_equal_ratio, label="window2"))
+    assert equal_report.comparison is not None
+    assert all(entry.delta_byte_share_pp == 0.0 for entry in equal_report.comparison.entries)
+    equal_md = render_markdown(equal_report)
+    assert "0.0 pp" in equal_md
+    assert "-0.0 pp" not in equal_md
+    assert "+0.0 pp" not in equal_md
+
+
+def test_mixed_kind_bare_marker_replay_and_line5_conflict(tmp_path: Path) -> None:
+    scope = "project:mixed-replay"
+    ignored_scope = "org:ignored-secret-scope"
+    raw_mixed_selected: list[dict[str, Any]] = [
+        _atomic_item(scope, "mem-core", 1, 150),
+        {
+            "kind": "topic-memory",
+            "artifact_address": {
+                "scope_id": ignored_scope,
+                "artifact": {"family": "topic-memory", "artifact_id": "SECRET_TOPIC_ID", "revision": 1},
+            },
+            "rendered_bytes": 500,
+            "truncated": False,
+        },
+        {
+            "kind": "experience",
+            "artifact_address": {
+                "scope_id": ignored_scope,
+                "artifact": {"family": "experience", "artifact_id": "SECRET_EXP_ID", "revision": 2},
+            },
+            "rendered_bytes": 300,
+            "truncated": False,
+        },
+        {
+            "kind": "profile",
+            "artifact_address": {
+                "scope_id": ignored_scope,
+                "artifact": {"family": "profile", "artifact_id": "profile", "revision": 1},
+            },
+            "rendered_bytes": 200,
+            "truncated": False,
+        },
+        {
+            "kind": "code",
+            "code_evidence": {
+                "scope_id": ignored_scope,
+                "path": "src/SECRET_FILE.py",
+                "file_sha256": "SECRET_SHA256",
+            },
+            "rendered_bytes": 400,
+            "truncated": False,
+        },
+        {"kind": "plugin:SECRET_PLUGIN", "extra_payload": "SECRET_PLUGIN_DATA"},
+    ]
+    bare_marker_selected: list[dict[str, Any]] = [
+        _atomic_item(scope, "mem-core", 1, 150),
+        {"kind": "non-atomic"},
+        {"kind": "non-atomic"},
+        {"kind": "non-atomic"},
+        {"kind": "non-atomic"},
+        {"kind": "non-atomic"},
+    ]
+
+    ok_path = _write_jsonl(
+        tmp_path / "mixed-replay.jsonl",
+        [
+            {"scope_id": scope, "receipt": {"receipt_id": "rcpt-mixed-1", "selected": raw_mixed_selected}},
+            # Replay of the same receipt projected with bare non-atomic markers -> deduplicated once.
+            {"scope_id": scope, "receipt_payload": {"receipt_id": "rcpt-mixed-1", "selected": bare_marker_selected}},
+            {
+                "scope_id": scope,
+                "receipt": {"receipt_id": "rcpt-mixed-2", "selected": [_atomic_item(scope, "mem-core", 1, 50)]},
+            },
+        ],
+    )
+    report = analyze_windows(load_window(ok_path, label="window1"))
+    payload = report_payload(report)
+    md = render_markdown(report)
+
+    assert payload["source_scope_count"] == 1
+    assert payload["distinct_memory_count"] == 1
+    assert payload["window1"]["total_rows"] == 3
+    assert payload["window1"]["measured_requests"] == 2
+    assert payload["window1"]["duplicate_receipt_rows"] == 1
+    assert payload["window1"]["ignored_non_atomic_selections"] == 5
+    assert payload["window1"]["total_atomic_selections"] == 2
+    assert payload["window1"]["total_rendered_bytes"] == 200
+    assert "- Ignored non-atomic-memory selections: 5" in md
+    assert "- Included Atomic Memory rendered bytes: 200 B" in md
+
+    combined = render_json(report) + md
+    for secret in (
+        ignored_scope,
+        "SECRET_TOPIC_ID",
+        "SECRET_EXP_ID",
+        "SECRET_FILE.py",
+        "SECRET_SHA256",
+        "SECRET_PLUGIN",
+        "SECRET_PLUGIN_DATA",
+    ):
+        assert secret not in combined
+
+    # Conflicting replay on line 5 (different ignored count) must fail with exact line 5 and zero leakage.
+    conflict_ignored_path = _write_jsonl(
+        tmp_path / "conflict-line5-ignored.jsonl",
+        [
+            {"scope_id": scope, "receipt": {"receipt_id": "SECRET_REPLAY_L5", "selected": raw_mixed_selected}},
+            {"scope_id": scope, "receipt": {"receipt_id": "rcpt-2", "selected": []}},
+            {"scope_id": scope, "receipt": None},
+            {
+                "scope_id": scope,
+                "receipt": {"receipt_id": "rcpt-4", "selected": [_atomic_item(scope, "mem-core", 1, 50)]},
+            },
+            {
+                "scope_id": scope,
+                "receipt": {
+                    "receipt_id": "SECRET_REPLAY_L5",
+                    "selected": bare_marker_selected[:-1],  # Missing one ignored marker -> conflict on line 5.
+                },
+            },
+        ],
+    )
+    with pytest.raises(ReceiptReportError) as exc_info:
+        load_window(conflict_ignored_path, label="window1")
+    err_msg = str(exc_info.value)
+    assert "window1 line 5" in err_msg
+    assert "first seen on line 1" in err_msg
+    assert "SECRET_REPLAY_L5" not in err_msg
+    assert scope not in err_msg
+
+
+def test_context_receipt_wrapper_and_multiple_carriers_rejected(tmp_path: Path) -> None:
+    scope = "project:reuse-wrapper"
+    item = _atomic_item(scope, "mem-reuse", 1, 160)
+    path = _write_jsonl(
+        tmp_path / "reuse.jsonl",
+        [
+            {
+                "scope_id": scope,
+                "context": {
+                    "status": "ready",
+                    "content": "SECRET_CONTEXT_CONTENT",
+                    "receipt": {"receipt_id": "rcpt-reuse-1", "selected": [item]},
+                },
+                "reuse": {"binding": "SECRET_REUSE_BINDING"},
+            },
+            # Identical replay under top-level receipt deduplicates cleanly.
+            {"scope_id": scope, "receipt": {"receipt_id": "rcpt-reuse-1", "selected": [item]}},
+            # Missing receipt inside context counts as missing_receipt_rows.
+            {"scope_id": scope, "context": {"status": "ready", "content": "SECRET"}, "reuse": {"binding": "SECRET"}},
+            {"scope_id": scope, "context": {"receipt": None}},
+        ],
+    )
+
+    report = analyze_windows(load_window(path, label="window1"))
+    assert report.window1.total_rows == 4
+    assert report.window1.measured_requests == 1
+    assert report.window1.duplicate_receipt_rows == 1
+    assert report.window1.missing_receipt_rows == 2
+    assert report.window1.total_rendered_bytes == 160
+    combined = render_json(report) + render_markdown(report)
+    assert "SECRET_CONTEXT_CONTENT" not in combined
+    assert "SECRET_REUSE_BINDING" not in combined
+
+    ambiguous = _write_jsonl(
+        tmp_path / "ambiguous.jsonl",
+        [
+            {"scope_id": scope, "receipt": {"receipt_id": "r1", "selected": []}},
+            {
+                "scope_id": scope,
+                "receipt": {"receipt_id": "SECRET_AMB", "selected": []},
+                "context": {"receipt": {"receipt_id": "SECRET_AMB", "selected": []}},
+            },
+        ],
+    )
+    with pytest.raises(ReceiptReportError) as exc_info:
+        load_window(ambiguous, label="window1")
+    assert "window1 line 2" in str(exc_info.value)
+    assert "SECRET_AMB" not in str(exc_info.value)
+
+
+def _extract_documented_jq_filters(markdown_path: Path) -> list[str]:
+    text = markdown_path.read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, flags=re.DOTALL)
+    filters: list[str] = []
+    for block in blocks:
+        match = re.search(r"jq -c(?: --arg scope_id \"\$SCOPE_ID\")? '(.+?)'", block, flags=re.DOTALL)
+        if match:
+            filters.append(match.group(1))
+    return filters
+
+
+def test_documented_jq_filters_retain_identical_selection_for_top_level_and_context_receipt(tmp_path: Path) -> None:
+    doc_paths = [
+        _REPO_ROOT / "evaluation" / "memory" / "receipt_selection_report" / "README.md",
+        _REPO_ROOT / "docs" / "en" / "docs" / "workflows" / "prepare-context-text.md",
+        _REPO_ROOT / "docs" / "zh" / "docs" / "workflows" / "prepare-context-text.md",
+    ]
+    extracted = [_extract_documented_jq_filters(path) for path in doc_paths]
+    for filters in extracted:
+        assert len(filters) == 2
+    # EN doc, ZH doc, and suite README stay in exact lockstep on both jq filters.
+    assert extracted[0] == extracted[1] == extracted[2]
+
+    jq_bin = shutil.which("jq")
+    if jq_bin is None:
+        pytest.skip("jq binary is not installed in this environment")
+
+    prepare_filter, diagnostics_filter = extracted[0]
+    scope = "project:jq-check"
+    receipt = {
+        "receipt_id": "rcpt-jq-1",
+        "query_digest": "sha256:SECRET_DIGEST",
+        "selected": [
+            {**_atomic_item(scope, "mem-jq-1", 2, 180, truncated=True), "extra_field": "SECRET_EXTRA"},
+            {
+                "kind": "topic-memory",
+                "artifact_address": {
+                    "scope_id": "org:SECRET_TOPIC_SCOPE",
+                    "artifact": {"family": "topic-memory", "artifact_id": "SECRET_TOPIC", "revision": 1},
+                },
+                "rendered_bytes": 420,
+                "truncated": False,
+            },
+            {
+                "kind": "code",
+                "code_evidence": {"path": "src/SECRET.py", "file_sha256": "SECRET_FILE_HASH"},
+                "rendered_bytes": 310,
+                "truncated": False,
+            },
+        ],
+    }
+
+    def run_jq(jq_filter: str, payload_obj: dict[str, Any], *, pass_scope: bool) -> dict[str, Any]:
+        cmd = [jq_bin, "-c"]
+        if pass_scope:
+            cmd.extend(["--arg", "scope_id", scope])
+        cmd.append(jq_filter)
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps(payload_obj).encode("utf-8"),
+            check=True,
+            capture_output=True,
+        )
+        out_text = proc.stdout.decode("utf-8").strip()
+        for secret in (
+            "SECRET_CONTENT",
+            "SECRET_BINDING",
+            "SECRET_DIGEST",
+            "SECRET_EXTRA",
+            "SECRET_TOPIC_SCOPE",
+            "SECRET_TOPIC",
+            "src/SECRET.py",
+            "SECRET_FILE_HASH",
+            "SECRET_QUERY",
+        ):
+            assert secret not in out_text
+        return json.loads(out_text)
+
+    # Filter 1: top-level .receipt, nested .context.receipt, and bare receipt produce identical output.
+    f1_top = run_jq(
+        prepare_filter,
+        {"status": "ready", "content": "SECRET_CONTENT", "receipt": receipt},
+        pass_scope=True,
+    )
+    f1_ctx = run_jq(
+        prepare_filter,
+        {
+            "context": {"status": "ready", "content": "SECRET_CONTENT", "receipt": receipt},
+            "reuse": {"binding": "SECRET_BINDING"},
+        },
+        pass_scope=True,
+    )
+    f1_bare = run_jq(prepare_filter, receipt, pass_scope=True)
+    f1_missing = run_jq(prepare_filter, {"status": "ready", "content": "SECRET_CONTENT"}, pass_scope=True)
+    f1_missing_ctx = run_jq(
+        prepare_filter,
+        {"context": {"status": "ready", "content": "SECRET_CONTENT"}, "reuse": {"binding": "SECRET_BINDING"}},
+        pass_scope=True,
+    )
+    assert f1_top == f1_ctx == f1_bare
+    assert f1_missing == {"scope_id": scope, "receipt": None}
+    assert f1_missing_ctx == {"scope_id": scope, "receipt": None}
+
+    # Filter 2: diagnostics .receipt_payload, top-level .receipt, and nested .context.receipt produce identical output.
+    f2_diag = run_jq(
+        diagnostics_filter,
+        {"scope_id": scope, "query_text": "SECRET_QUERY", "receipt_payload": receipt},
+        pass_scope=False,
+    )
+    f2_top = run_jq(diagnostics_filter, {"scope_id": scope, "receipt": receipt}, pass_scope=False)
+    f2_ctx = run_jq(
+        diagnostics_filter,
+        {"scope_id": scope, "context": {"receipt": receipt}, "reuse": {"binding": "SECRET_BINDING"}},
+        pass_scope=False,
+    )
+    f2_missing = run_jq(diagnostics_filter, {"scope_id": scope, "receipt_payload": None}, pass_scope=False)
+    assert f2_diag == f2_top == f2_ctx
+    assert f2_missing == {"scope_id": scope, "receipt_payload": None}
+
+    # Both filters retain the exact same normalized selection and bare markers, matching raw ingestion.
+    assert f1_top["receipt"] == f2_diag["receipt_payload"]
+    projected_w = _write_jsonl(tmp_path / "projected.jsonl", [f1_top, f2_ctx, f1_missing])
+    raw_w = _write_jsonl(
+        tmp_path / "raw.jsonl",
+        [
+            {"scope_id": scope, "receipt": receipt},
+            {"scope_id": scope, "context": {"receipt": receipt}},
+            {"scope_id": scope, "receipt": None},
+        ],
+    )
+    projected_report = analyze_windows(load_window(projected_w, label="window1"))
+    raw_report = analyze_windows(load_window(raw_w, label="window1"))
+    assert render_json(projected_report) == render_json(raw_report)
+    assert render_markdown(projected_report) == render_markdown(raw_report)
+    assert projected_report.window1.measured_requests == 1
+    assert projected_report.window1.duplicate_receipt_rows == 1
+    assert projected_report.window1.missing_receipt_rows == 1
+    assert projected_report.window1.ignored_non_atomic_selections == 2
+    assert projected_report.window1.total_atomic_selections == 1
+    assert projected_report.window1.total_rendered_bytes == 180
+    assert projected_report.source_scope_count == 1
