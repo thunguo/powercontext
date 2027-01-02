@@ -1674,21 +1674,29 @@ describe("OpenClaw capture-path operational message filtering (#3398)", () => {
 
     const tildeFence = "~~~\nHEARTBEAT_OK\n~~~";
     const indentedCode = "    HEARTBEAT_OK\n    Current time: 2026-12-31 09:00 UTC";
+    const indentedExplanation = "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY";
+    const timestampedIndentedCode = "[Thu 2026-12-31 09:40 UTC]     HEARTBEAT_OK";
     const inlineBacktickWithNotification = "We ignore `HEARTBEAT_OK` messages.\nHEARTBEAT_OK";
     const multilineQuote = 'She pasted:\n"\nHEARTBEAT_OK\n"';
     const currentTimeQuestion = "Current time: should I display UTC or the user's local time?";
     const sessionStatusQuestion = "Session status: should we expire idle sessions after 30 minutes?";
     const toolOutputQuestion = "Tool output: how should JSON errors be formatted?";
+    const bracketedSystemQuestion = "System: [Windows] Which terminal should I use?";
+    const bracketedCronQuestion = "[cron] How can I disable the daily backup job?";
     const spacedText = "HEARTBEAT_OK\nA\n\n\n\nB";
 
     const inputs = [
       tildeFence,
       indentedCode,
+      indentedExplanation,
+      timestampedIndentedCode,
       inlineBacktickWithNotification,
       multilineQuote,
       currentTimeQuestion,
       sessionStatusQuestion,
       toolOutputQuestion,
+      bracketedSystemQuestion,
+      bracketedCronQuestion,
       spacedText,
     ];
     for (let i = 0; i < inputs.length; i++) {
@@ -1707,6 +1715,10 @@ describe("OpenClaw capture-path operational message filtering (#3398)", () => {
       `User: ${tildeFence}`,
       `User: ${indentedCode}`,
       `User: ${indentedCode}`,
+      `User: ${indentedExplanation}`,
+      `User: ${indentedExplanation}`,
+      "User:     HEARTBEAT_OK",
+      "User:     HEARTBEAT_OK",
       "User: We ignore `HEARTBEAT_OK` messages.",
       "User: We ignore `HEARTBEAT_OK` messages.",
       `User: ${multilineQuote}`,
@@ -1717,6 +1729,10 @@ describe("OpenClaw capture-path operational message filtering (#3398)", () => {
       `User: ${sessionStatusQuestion}`,
       `User: ${toolOutputQuestion}`,
       `User: ${toolOutputQuestion}`,
+      `User: ${bracketedSystemQuestion}`,
+      `User: ${bracketedSystemQuestion}`,
+      `User: ${bracketedCronQuestion}`,
+      `User: ${bracketedCronQuestion}`,
       "User: A\n\n\n\nB",
       "User: A\n\n\n\nB",
     ];

@@ -59,7 +59,7 @@ const BLOCKQUOTE_LINE_RE = /^[ \t]*>/u;
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/u;
 const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
 
-const LEADING_BRACKET_PREFIX_RE = /^[ \t]*\[([^\r\n\]]+)\](?:[ \t]+|$)/u;
+const LEADING_BRACKET_PREFIX_RE = /^[ \t]*\[([^\r\n\]]+)\](?:[ \t]|$)/u;
 const PURE_ENVELOPE_TIMESTAMP_RE =
   /^(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[ \t]+)?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2}|[ \t]+(?:UTC|GMT|[A-Z]{2,5}|[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)(?:[+-]\d{1,2}(?::?\d{2})?)?)?$/u;
 const EMBEDDED_ENVELOPE_TIMESTAMP_RE = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}\b/u;
@@ -119,14 +119,16 @@ const OPERATIONAL_LINE_PATTERNS: readonly RegExp[] = [
   /^[ \t]*A scheduled cron event was triggered, but no event content was found\. Handle this internally and reply HEARTBEAT_OK.*$/iu,
   // OpenClaw message-id hint line.
   /^[ \t]*\[message_id:[ \t]*[^\]]+\][ \t]*$/iu,
-  // Bracketed operational headers (cron, heartbeat, system/runtime diagnostics).
-  /^[ \t]*\[(?:cron(?::[^\]]*)?|heartbeat(?::[^\]]*)?|system[ \t]+message|openclaw[ \t]+(?:heartbeat(?:\s+poll)?(?::[^\]]*)?|cron(?::[^\]]*)?|system|diagnostic|runtime)|plugin[ \t]+diagnostics?)\](?:[ \t]+[^\r\n]*)?$/iu,
-  /^[ \t]*\[system\](?:[ \t]+(?!.*\?[ \t]*$)[^\r\n]*)?$/iu,
-  // OpenClaw bracketed system/cron/heartbeat event lines (require bracketed tag after colon).
-  /^[ \t]*(?:System|Cron|Heartbeat):[ \t]+\[[^\]]+\].*$/u,
-  // Internal plugin runtime diagnostics (never genuine questions).
-  /^[ \t]*(?:memory-powercontext|openclaw-memory-powercontext):[ \t]+(?!.*\?[ \t]*$)\S.*$/u,
 ];
+
+const QUESTION_PUNCT_RE = /[?？](?:$|[\s)"'\]”’」』])/u;
+const BRACKETED_OPERATIONAL_HEADER_RE =
+  /^[ \t]*\[(?:cron:[^\s\]][^\r\n\]]*|heartbeat(?::[^\s\]][^\r\n\]]*)?|system[ \t]+message|system|openclaw[ \t]+(?:heartbeat(?:[ \t]+poll)?(?::[^\r\n\]]*)?|cron(?::[^\r\n\]]*)?|system|diagnostic|runtime)|plugin[ \t]+diagnostics?)\](?:[ \t]+([^\r\n]*))?$/iu;
+const PREFIXED_OPERATIONAL_EVENT_RE =
+  /^[ \t]*(?:System|Cron|Heartbeat):[ \t]+\[([^\r\n\]]+)\](?:[ \t]+([^\r\n]*))?$/u;
+const OPERATIONAL_SUBTAG_RE = /^(?:cron|heartbeat|openclaw|system)[ \t]*:[ \t]*\S/iu;
+const PLUGIN_DIAGNOSTIC_LINE_RE =
+  /^[ \t]*(?:memory-powercontext|openclaw-memory-powercontext):[ \t]+(\S[^\r\n]*)$/u;
 
 const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
 
@@ -190,6 +192,41 @@ function isToolStatusLine(line: string): boolean {
   return Boolean(match && isSingleLineJsonContainer(match[1]));
 }
 
+function isOperationalBracketTag(tag: string): boolean {
+  const trimmed = tag.trim();
+  return (
+    PURE_ENVELOPE_TIMESTAMP_RE.test(trimmed) ||
+    trimmed.toLowerCase() === "unknown-time" ||
+    OPERATIONAL_SUBTAG_RE.test(trimmed)
+  );
+}
+
+function isBracketedOperationalHeaderLine(line: string): boolean {
+  const match = line.match(BRACKETED_OPERATIONAL_HEADER_RE);
+  if (!match) {
+    return false;
+  }
+  const rest = match[1] ?? "";
+  return !QUESTION_PUNCT_RE.test(rest);
+}
+
+function isPrefixedOperationalEventLine(line: string): boolean {
+  const match = line.match(PREFIXED_OPERATIONAL_EVENT_RE);
+  if (!match) {
+    return false;
+  }
+  if (!isOperationalBracketTag(match[1])) {
+    return false;
+  }
+  const rest = match[2] ?? "";
+  return !QUESTION_PUNCT_RE.test(rest);
+}
+
+function isPluginDiagnosticLine(line: string): boolean {
+  const match = line.match(PLUGIN_DIAGNOSTIC_LINE_RE);
+  return Boolean(match && !QUESTION_PUNCT_RE.test(match[1]));
+}
+
 function isOperationalLine(line: string): boolean {
   const trimmed = line.trim();
   if (
@@ -203,6 +240,9 @@ function isOperationalLine(line: string): boolean {
     isCurrentTimeLine(line) ||
     isSessionStatusLine(line) ||
     isToolStatusLine(line) ||
+    isBracketedOperationalHeaderLine(line) ||
+    isPrefixedOperationalEventLine(line) ||
+    isPluginDiagnosticLine(line) ||
     OPERATIONAL_LINE_PATTERNS.some((pattern) => pattern.test(line))
   );
 }
@@ -682,7 +722,7 @@ export function filterOpenClawCaptureText(raw: string): string | undefined {
           index += 1;
           continue;
         }
-        if (BLOCKQUOTE_LINE_RE.test(line)) {
+        if (INDENTED_CODE_LINE_RE.test(line) || BLOCKQUOTE_LINE_RE.test(line)) {
           tagged.push({ text: line, removed: false });
           atLeadingBoundary = false;
           index += 1;

@@ -64,6 +64,9 @@ describe("OpenClaw capture filter", () => {
       "[heartbeat] polling workspace",
       "[System Message] gateway restarted",
       "System: [2026-12-31 09:00 UTC] Node reconnected",
+      "System: [2026-12-31 09:00:00 GMT+8] Session compacted",
+      "System: [unknown-time] Gateway restarted",
+      "Cron: [cron:daily-sync] Triggered scheduled check",
       "Current time: 2026-12-31 09:00 UTC",
       "Current time: Thursday, December 31st, 2026 - 9:00 AM (UTC)\nReference UTC: 2026-12-31 09:00 UTC",
       "Session status: active (model=default)",
@@ -242,6 +245,16 @@ describe("OpenClaw capture filter", () => {
       "How do I stop Current time: lines from appearing in prompts?",
       'Someone pasted "Tool result: completed" in the issue description.',
       "System: needs at least 8GB RAM for local builds.",
+      "System: [Windows] Which terminal should I use?",
+      "System: [Windows] I prefer PowerShell over cmd.",
+      "System: [2026-12-31 09:00 UTC] Why did the node disconnect?",
+      "[cron] How can I disable the daily backup job?",
+      "[cron:daily-backup] How can I disable the daily backup job?",
+      "Cron: [daily-backup] How do I pause this schedule?",
+      "[heartbeat] How often does OpenClaw poll?",
+      "[System Message] Why did this banner appear?",
+      "[system] Which terminal should I use?",
+      "memory-powercontext: why did recall return empty？",
       "Can you explain why [cron] jobs ran twice yesterday?",
     ];
 
@@ -299,6 +312,7 @@ describe("OpenClaw capture filter", () => {
       "\tHEARTBEAT_OK",
       "    Current time: 2026-12-31 09:00 UTC",
       "    HEARTBEAT_OK\n    Current time: 2026-12-31 09:00 UTC",
+      "Please explain:\n\n    HEARTBEAT_OK\n    NO_REPLY",
       "    <powercontext_memory>\n    recalled fact\n    </powercontext_memory>",
     ];
 
@@ -309,6 +323,24 @@ describe("OpenClaw capture filter", () => {
         captureTranscript([{ role: "user", content: [{ type: "text", text }] }], 4000),
       ).toBe(`User: ${text}`);
     }
+
+    // Leading timestamp envelopes consume only the envelope separator so indented code stays intact.
+    expect(filterOpenClawCaptureText("[Thu 2026-12-31 09:40 UTC]     HEARTBEAT_OK")).toBe("    HEARTBEAT_OK");
+    expect(
+      captureTranscript([{ role: "user", content: "[Thu 2026-12-31 09:40 UTC]     HEARTBEAT_OK" }], 4000),
+    ).toBe("User:     HEARTBEAT_OK");
+    expect(filterOpenClawCaptureText("[Thu 2026-12-31 09:40 UTC]     HEARTBEAT_OK\n    NO_REPLY")).toBe(
+      "    HEARTBEAT_OK\n    NO_REPLY",
+    );
+    expect(filterOpenClawCaptureText("[Thu 2026-12-31 09:40 UTC] \tHEARTBEAT_OK")).toBe("\tHEARTBEAT_OK");
+    expect(
+      filterOpenClawCaptureText(
+        "[Thu 2026-12-31 09:40 UTC]     <powercontext_memory>\n    recalled fact\n    </powercontext_memory>",
+      ),
+    ).toBe("    <powercontext_memory>\n    recalled fact\n    </powercontext_memory>");
+    // Envelope separator plus 0-3 spaces is not an indented code block and is still dropped.
+    expect(filterOpenClawCaptureText("[Thu 2026-12-31 09:40 UTC]   HEARTBEAT_OK")).toBeUndefined();
+    expect(filterOpenClawCaptureText("[Thu 2026-12-31 09:40 UTC]    HEARTBEAT_OK")).toBeUndefined();
 
     // Indented code followed by a top-level host notification keeps the indented code and drops the notification.
     const indentedThenNotification = [
