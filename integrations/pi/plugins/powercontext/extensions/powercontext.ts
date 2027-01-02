@@ -15,6 +15,7 @@
  */
 
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
+import { createSessionCaptureController, type SessionCaptureController } from '../src/capture-state.ts'
 import { PowerContextClient } from '../src/client.ts'
 import { registerCommands } from '../src/commands.ts'
 import { resolveConfig } from '../src/config.ts'
@@ -43,7 +44,7 @@ const GATEWAY_SCOPE_ID = /^[\x21-\x2b\x2d-\x7e]{1,256}$/
  */
 const GATEWAY_REQUEST_MARKER = 'x-powercontext-pi-gateway-request'
 
-function createRuntime(): PluginRuntime {
+function createRuntime(): { runtime: PluginRuntime; captureState: SessionCaptureController } {
   const config = resolveConfig()
   const client = new PowerContextClient({
     baseUrl: config.baseUrl,
@@ -64,23 +65,29 @@ function createRuntime(): PluginRuntime {
     }
   }
   const flusher = createPendingSourceFlusher(client, config, diagnostic)
-  return {
+  const captureState = createSessionCaptureController()
+  const runtime: PluginRuntime = {
     client,
     config,
     resolveScope(cwd) {
       return resolveScopeId(client, cwd, config.scopeId)
     },
+    captureControl: captureState,
     recordCapture: (scopeId, position) => flusher.record(scopeId, position),
     flushPending: (lifecycleEvent, signal) => flusher.flush(lifecycleEvent, signal),
     diagnostic,
     observe: emitDiagnostic,
   }
+  return { runtime, captureState }
 }
 
 export default function powercontextPi(pi: ExtensionAPI): void {
   let runtime: PluginRuntime | undefined
+  let captureState: SessionCaptureController | undefined
   try {
-    runtime = createRuntime()
+    const created = createRuntime()
+    runtime = created.runtime
+    captureState = created.captureState
   } catch (error) {
     // Invalid local configuration must not prevent Pi from starting. Pi's UI is not available yet while it loads
     // extensions, so the warning waits for the session to start.
@@ -108,17 +115,40 @@ export default function powercontextPi(pi: ExtensionAPI): void {
   // the next prompt and every request of one prompt's tool loop uses the same Scope.
   let gatewayScope: { cwd: string; scopeId: Promise<string | undefined> } | undefined
 
+  if (runtime && captureState) {
+    const activeRuntime = runtime
+    const activeCaptureState = captureState
+    pi.on('input', (event, ctx) => {
+      const isStreaming = event.streamingBehavior !== undefined
+        || (typeof ctx.isIdle === 'function' && !ctx.isIdle())
+      activeCaptureState.recordInput(
+        ctx.sessionManager?.getSessionId?.(),
+        event.text,
+        activeRuntime.config.capturePrompts,
+        isStreaming,
+      )
+      return undefined
+    })
+  }
+
   pi.on('before_agent_start', async (event, ctx) => {
     summarizing = false
     if (!runtime) return undefined
+    const sessionId = ctx.sessionManager.getSessionId()
+    const capturePrompt = captureState?.resolveTurnCapture(
+      sessionId,
+      event.prompt,
+      runtime.config.capturePrompts,
+    )
     const systemPrompt = `${event.systemPrompt}\n\n${GUIDANCE}`
     const recalled = await recallBeforeAgentStart({
       prompt: event.prompt,
       systemPrompt,
       cwd: ctx.cwd,
-      sessionId: ctx.sessionManager.getSessionId(),
+      sessionId,
       branch: ctx.sessionManager.getBranch(),
       signal: ctx.signal,
+      capturePrompt,
       runtime,
     })
     return recalled ?? { systemPrompt }
@@ -199,9 +229,6 @@ export default function powercontextPi(pi: ExtensionAPI): void {
     pi.on('turn_start', () => {
       summarizing = false
     })
-    pi.on('session_compact', () => {
-      summarizing = false
-    })
     pi.on('session_before_tree', () => {
       summarizing = true
     })
@@ -211,12 +238,19 @@ export default function powercontextPi(pi: ExtensionAPI): void {
   }
 
   pi.on('agent_end', (_event, ctx) => {
+    captureState?.endAgentTurn(ctx.sessionManager?.getSessionId?.())
     void runtime?.flushPending?.('agent_end', ctx.signal)
   })
 
-  pi.on('session_before_compact', async (event, _ctx) => {
+  pi.on('session_before_compact', async (event, ctx) => {
     summarizing = true
+    captureState?.beginCompaction(ctx.sessionManager?.getSessionId?.(), event.reason, event.signal)
     await runtime?.flushPending?.('session_before_compact', event.signal)
+  })
+
+  pi.on('session_compact', (event, ctx) => {
+    summarizing = false
+    captureState?.endCompaction(ctx.sessionManager?.getSessionId?.(), event.reason)
   })
 
   pi.on('session_before_switch', async (_event, ctx) => {
@@ -224,6 +258,7 @@ export default function powercontextPi(pi: ExtensionAPI): void {
   })
 
   pi.on('session_shutdown', async (_event, ctx) => {
+    captureState?.clearSessionPending(ctx.sessionManager?.getSessionId?.())
     await runtime?.flushPending?.('session_shutdown', ctx.signal)
   })
 }

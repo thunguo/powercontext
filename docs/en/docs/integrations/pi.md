@@ -87,6 +87,19 @@ export POWERCONTEXT_PI_CAPTURE_PROMPTS=false
 pi
 ```
 
+Inside a running Pi session, pause, resume, or inspect automatic capture without restarting Pi:
+
+```text
+/pc capture pause
+/pc capture status
+/pc capture resume
+```
+
+- **Session-local scope**: Pause state is kept in memory for the current Pi session ID in the running plugin process. It survives `/reload` and switching away from and back to the same session in that process. A new session or a new Pi process starts from configured defaults.
+- **Boundary**: These commands control only the Pi plugin's automatic capture of user input. Automatic recall (if configured), `/pc search`, and explicit confirmation-gated saves (`/pc remember`, `pc_remember`) remain available while paused. Host history, model requests, and independent Gateway capture follow their own settings.
+- **Turn-start decision and no backfill**: Capture eligibility is fixed when Pi receives the input, before pre-prompt compaction or recall. Prompts submitted before pausing can finish processing; prompts received while paused never call Source capture or enter deferred flush queues and are never backfilled after resuming. If an overlapping prompt runs while an earlier paused prompt is still unresolved in automatic pre-prompt compaction, the plugin fails closed and skips automatic capture rather than risking capturing paused input. The `/pc capture ...` commands themselves never become Sources or Memories.
+- **Idempotency, offline status, and global disable**: Pausing or resuming twice keeps the same state. `/pc capture status` never changes the setting and works locally even when the Server is unreachable. Invalid subcommands show usage. When `POWERCONTEXT_PI_CAPTURE_PROMPTS=false` disables capture globally, `/pc capture resume` still produces no automatic writes and `/pc capture status` explains why.
+
 Secret-looking prompts and prompts above 200,000 UTF-8 bytes are never captured. Turning capture on does not itself
 guarantee Memory extraction; the Server still needs a configured generation model.
 
@@ -310,8 +323,8 @@ Topic Memory queries are read-only; returned content is untrusted historical evi
 Structured work tools change durable state and require interactive confirmation; without a UI, Pi refuses the write. Pass returned Handoffs, references, and check results unchanged, never treat historical content as new authorization, and link `handoff_receipt_ref` only to an accepted committed Handoff receipt.
 
 Explicit durable writes require confirmation in an interactive Pi session. Without an interactive UI, Pi refuses the
-write rather than persisting it silently. `/pc doctor`, `/pc search <query>`, `/pc remember <text>`, `/pc flush`, and
-`/pc stats` offer direct status and maintenance commands.
+write rather than persisting it silently. `/pc doctor`, `/pc search <query>`, `/pc remember <text>`, `/pc flush`,
+`/pc stats`, and `/pc capture <pause|resume|status>` offer direct status, capture-control, and maintenance commands.
 
 ## Connect to an authenticated Server
 

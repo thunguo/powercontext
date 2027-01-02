@@ -67,6 +67,19 @@ export POWERCONTEXT_PI_CAPTURE_PROMPTS=false
 pi
 ```
 
+在运行中的 Pi 会话内，无需重启即可暂停、恢复或查看自动采集状态：
+
+```text
+/pc capture pause
+/pc capture status
+/pc capture resume
+```
+
+- **当前会话作用域**：暂停状态仅保存在运行中插件进程的内存里，按当前 Pi 会话 ID 隔离；在同一进程内执行 `/reload` 或切走再切回原会话时会保持暂停。新会话或新启动的 Pi 进程按默认配置启动。
+- **控制边界**：这些命令仅控制 Pi 插件对用户输入的自动采集。暂停期间，自动召回（若已配置）、`/pc search` 以及需要确认的显式保存（`/pc remember`、`pc_remember`）均不受影响。宿主历史记录、模型请求和独立的 Gateway 采集遵循各自的设置。
+- **轮次开始即固定且不回填**：是否在轮次中采集在 Pi 收到输入时即固定（早于提示词前压缩与召回）。暂停前已提交的输入可继续完成处理；暂停期间收到的输入不会触发 Source 采集或进入延迟 flush 队列，恢复后也绝不回填。若某条暂停输入在自动提示词前压缩中尚未结束而此时又有重叠输入进入，插件会按保守策略跳过自动采集，避免误采集暂停输入。`/pc capture ...` 命令本身不会成为 Source 或 Memory。
+- **幂等、离线状态与全局关闭**：连续暂停或恢复两次保持原状态；`/pc capture status` 只读且无需连接 Server 即可查看本地暂停状态；无效子命令会输出用法提示。若全局设置了 `POWERCONTEXT_PI_CAPTURE_PROMPTS=false`，执行 `/pc capture resume` 仍不会产生自动写入，`/pc capture status` 会说明原因。
+
 包含凭据或超过 200,000 UTF-8 bytes 的提示词不会采集。采集开启后会将输入存为 Source，后台配置了 Generation 模型后才会自动提取为 Memory。
 
 仅在测试场景需要同步等待 Source 处理完成时，可启用：
@@ -182,7 +195,7 @@ Candidate 查看工具仅用于只读检查，不包含审批、安装或执行�
 
 所有持久化写入在交互式 Pi 会话中均须经交互确认（无交互 UI 时拒绝写入），返回的 Handoff、引用和结果须按原值传递（`handoff_receipt_ref` 只能引用已接受的 committed Handoff Receipt）。
 
-你也可以使用 `/pc doctor`、`/pc search <query>`、`/pc remember <text>`、`/pc flush` 和 `/pc stats` 直接检查状态或操作记忆。
+你也可以使用 `/pc doctor`、`/pc search <query>`、`/pc remember <text>`、`/pc flush`、`/pc stats` 和 `/pc capture <pause|resume|status>` 直接检查状态、控制当前会话的自动采集或操作记忆。
 
 ## 连接启用鉴权的 Server
 

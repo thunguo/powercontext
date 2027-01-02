@@ -349,6 +349,81 @@ def test_pi_linked_worktree_falls_back_to_its_checkout_binding(
     _wait_until(lambda: pi_stack.sources(worktree_scope) == [bound], "pi_worktree_own_source_missing")
 
 
+def test_pi_capture_pause_resume_and_session_isolation(pi_stack: PiStack) -> None:
+    prompt_a = "We normally release on Wednesday"
+    prompt_b = "What if we moved to Thursday?"
+    prompt_c = "Friday is confirmed for the release"
+    prompt_s2 = "Second session release checklist"
+
+    host = pi_stack.open()
+    try:
+        host.prompt(prompt_a)
+        _wait_until(lambda: pi_stack.sources() == [prompt_a], "pi_capture_a_missing")
+
+        pause_msg = _pc_command(host, "/pc capture pause")
+        assert "paused for this session" in pause_msg
+        status_paused = _pc_command(host, "/pc capture status")
+        assert "Automatic prompt capture: paused (this session)" in status_paused
+        assert "Gateway capture follow their own settings" in status_paused
+
+        host.prompt(prompt_b)
+        # Recall still runs while paused, while B never becomes a Source.
+        assert any(
+            record["path"] == "/v1/context/prepare" and prompt_b in record["request"].get("query", "")
+            for record in pi_stack.wire.records
+        ), "pi_recall_during_pause_missing"
+        assert pi_stack.sources() == [prompt_a]
+
+        resume_msg = _pc_command(host, "/pc capture resume")
+        assert "resumed for this session" in resume_msg
+        host.prompt(prompt_c)
+        _wait_until(lambda: pi_stack.sources() == [prompt_a, prompt_c], "pi_capture_c_missing")
+
+        # Pause session 1 again, then open a new session in the same Pi process: defaults apply independently.
+        _pc_command(host, "/pc capture pause")
+        assert host.request("new_session") == {"cancelled": False}
+        status_new = _pc_command(host, "/pc capture status")
+        assert "Automatic prompt capture: active" in status_new
+        host.prompt(prompt_s2)
+        _wait_until(lambda: pi_stack.sources() == [prompt_a, prompt_c, prompt_s2], "pi_session2_capture_missing")
+    finally:
+        host.close()
+
+    # Exact Source write log: A, C, and session 2 once each; never B or /pc commands.
+    capture_posts = [
+        record["request"]["content"] for record in pi_stack.wire.records if record["path"] == "/v1/sources/content"
+    ]
+    assert capture_posts == [prompt_a, prompt_c, prompt_s2]
+
+    # Globally disabled capture stays inactive even after /pc capture resume.
+    disabled = pi_stack.open(POWERCONTEXT_PI_CAPTURE_PROMPTS="false")
+    try:
+        disabled_resume = _pc_command(disabled, "/pc capture resume")
+        assert "POWERCONTEXT_PI_CAPTURE_PROMPTS=false" in disabled_resume
+        disabled_status = _pc_command(disabled, "/pc capture status")
+        assert "disabled (global config)" in disabled_status
+        disabled.prompt("Must not be captured when globally disabled")
+    finally:
+        disabled.close()
+    assert pi_stack.sources() == [prompt_a, prompt_c, prompt_s2]
+
+
+def _pc_command(host: PiHost, command: str) -> str:
+    """Invoke a /pc extension command over Pi RPC and return its notification text."""
+    before = len(host.events)
+    host.request("prompt", message=command)
+    deadline = time.monotonic() + 10
+    while True:
+        notifications = [
+            event["message"]
+            for event in host.events[before:]
+            if event.get("type") == "extension_ui_request" and event.get("method") == "notify"
+        ]
+        if notifications:
+            return notifications[-1]
+        host.next(deadline)
+
+
 @contextmanager
 def _pending_prompt(pi_stack: PiStack) -> Iterator[PiHost]:
     """Run Pi with one accepted prompt Source left pending behind an unavailable flush route."""
