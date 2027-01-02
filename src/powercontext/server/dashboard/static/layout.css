@@ -288,5 +288,11 @@ limitations under the License.
 
 /* Scope-level evidence stays separate from artifact publication and reading state. */
 .artifact-processing { border: 1px solid var(--tblr-border-color); border-radius: .5rem; padding: 1rem 1.25rem; }
+.artifact-processing-batch { padding-top: .875rem; border-top: 1px solid var(--tblr-border-color); }
+.artifact-processing-batch-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; margin: 0; }
+.artifact-processing-batch-metrics > div { padding: .625rem .75rem; border: 1px solid var(--tblr-border-color); border-radius: .375rem; background: var(--tblr-bg-surface-secondary); min-width: 0; }
+.artifact-processing-batch-metrics dt { color: var(--tblr-secondary-color); font-size: .75rem; font-weight: 500; margin-bottom: .25rem; }
+.artifact-processing-batch-metrics dd { margin: 0; font-size: 1.125rem; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.25; }
+@media (max-width: 575.98px) { .artifact-processing-batch-metrics { grid-template-columns: minmax(0, 1fr); } }
 .artifact-processing-drawer { --tblr-offcanvas-width: 30rem; max-width: 100%; }
 .artifact-processing-drawer .offcanvas-body { overflow-wrap: anywhere; }

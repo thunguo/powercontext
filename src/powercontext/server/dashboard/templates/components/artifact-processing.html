@@ -14,13 +14,49 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 {% if scope and not record_only %}
+{% set batch_tracking_enabled = processing_family == 'atomic-memory' %}
 <section class="artifact-processing mb-4" data-artifact-processing data-scope="{{ scope }}" data-family="{{ processing_family }}"
+         {% if batch_tracking_enabled %}data-batch-tracking="true"{% endif %}
          data-url="/dashboard/artifact-processing-status?{{ {'scope':scope,'family':processing_family,'lang':language}|urlencode }}"
          data-error="{{ t.ps_error }}" data-denied="{{ t.ps_denied }}" data-stale="{{ t.ps_stale }}" data-previous="{{ t.ps_previous }}">
   <div class="d-flex justify-content-between align-items-center gap-3 flex-wrap mb-2"><h2 class="h3 m-0">{{ t.ps_title }}</h2>
-    <button type="button" class="btn btn-sm" data-processing-refresh>{{ t.ps_refresh }}</button></div>
+    <div class="d-flex align-items-center gap-2 flex-wrap">
+      {% if batch_tracking_enabled %}
+      <button type="button" class="btn btn-sm" data-batch-start disabled>{{ t.ps_batch_start }}</button>
+      <button type="button" class="btn btn-sm" data-batch-reset hidden disabled>{{ t.ps_batch_reset }}</button>
+      <button type="button" class="btn btn-sm btn-ghost-secondary" data-batch-cancel hidden>{{ t.ps_batch_cancel }}</button>
+      {% endif %}
+      <button type="button" class="btn btn-sm" data-processing-refresh>{{ t.ps_refresh }}</button>
+    </div></div>
   <p class="small text-secondary mb-2">{{ scope }} · {{ processing_family|artifact_family_label(t) }}<br>{{ t.ps_scope }}</p>
   <p class="text-secondary mb-0" data-processing-feedback role="status">{{ t.ps_loading }}</p>
+  {% if batch_tracking_enabled %}
+  <div class="artifact-processing-batch mt-3 mb-3" data-batch-panel hidden
+       data-label-in-progress="{{ t.ps_batch_in_progress }}"
+       data-label-complete="{{ t.ps_batch_complete }}"
+       data-label-pending-reading="{{ t.ps_batch_pending_reading }}"
+       data-label-status-progress="{{ t.ps_batch_status_progress }}"
+       data-label-status-progress-newer="{{ t.ps_batch_status_progress_newer }}"
+       data-label-status-complete="{{ t.ps_batch_status_complete }}"
+       data-label-status-complete-newer="{{ t.ps_batch_status_complete_newer }}"
+       data-label-status-pending="{{ t.ps_batch_status_pending }}"
+       data-label-status-failed="{{ t.ps_batch_status_failed }}"
+       data-label-status-invalid="{{ t.ps_batch_status_invalid }}"
+       data-label-status-unavailable-no-history="{{ t.ps_batch_status_unavailable_no_history }}">
+    <div class="d-flex align-items-center gap-2 flex-wrap mb-2">
+      <strong class="small">{{ t.ps_batch_title }}</strong>
+      <span class="badge bg-azure-lt" data-batch-badge></span>
+      <span class="badge bg-warning-lt" data-batch-retained hidden>{{ t.ps_batch_last_known }}</span>
+    </div>
+    <dl class="artifact-processing-batch-metrics mb-2">
+      <div><dt>{{ t.ps_batch_cursor }}</dt><dd data-batch-cursor>—</dd></div>
+      <div><dt>{{ t.ps_batch_target }}</dt><dd data-batch-target>—</dd></div>
+      <div><dt>{{ t.ps_batch_head }}</dt><dd data-batch-head>—</dd></div>
+    </dl>
+    <p class="small mb-1" data-batch-status role="status"></p>
+    <p class="small text-secondary mb-0" data-batch-note>{{ t.ps_batch_position_note }}</p>
+  </div>
+  {% endif %}
   <div data-processing-result></div>
   <noscript>{{ t.ps_no_script }}</noscript>
 </section>
