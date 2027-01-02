@@ -36,6 +36,43 @@ limitations under the License.
     return {ok: true, value: parsed};
   }
 
+  function fitSectionLimits(selectedFamilies, familySpecs, maxEntries) {
+    if (!Array.isArray(familySpecs) || typeof maxEntries !== 'number' || maxEntries < 1) return null;
+    const selectedSet = new Set(Array.isArray(selectedFamilies) ? selectedFamilies : []);
+    const ordered = familySpecs.filter(spec => selectedSet.has(spec.family));
+    if (ordered.length > maxEntries) return null;
+    const defaultTotal = ordered.reduce((sum, spec) => sum + spec.limit, 0);
+    if (defaultTotal <= maxEntries) {
+      return ordered.map(spec => ({family: spec.family, limit: spec.limit}));
+    }
+    const limits = ordered.map(() => 1);
+    let remaining = maxEntries - ordered.length;
+    while (remaining > 0) {
+      let progressed = false;
+      for (let i = 0; i < ordered.length && remaining > 0; i += 1) {
+        if (limits[i] < ordered[i].limit) {
+          limits[i] += 1;
+          remaining -= 1;
+          progressed = true;
+        }
+      }
+      if (!progressed) break;
+    }
+    return ordered.map((spec, i) => ({family: spec.family, limit: limits[i]}));
+  }
+
+  function effectiveFamilyLimits(selectedFamilies, familySpecs, maxEntries) {
+    const fitted = fitSectionLimits(selectedFamilies, familySpecs, maxEntries);
+    const fittedMap = new Map((fitted || []).map(item => [item.family, item.limit]));
+    const limits = {};
+    for (const spec of Array.isArray(familySpecs) ? familySpecs : []) {
+      limits[spec.family] = fittedMap.has(spec.family)
+        ? fittedMap.get(spec.family)
+        : Math.min(spec.limit, maxEntries);
+    }
+    return limits;
+  }
+
   function formatFamilyLimitError(config) {
     const cap = config.maxEntries;
     if (cap === 1 && config.labels.validationFamiliesLimitOne) {
@@ -54,7 +91,10 @@ limitations under the License.
       errors.query = config.labels.validationQueryTooLong;
     }
 
-    const families = Array.isArray(inputs.families) ? inputs.families : [];
+    const rawFamilies = Array.isArray(inputs.families) ? inputs.families : [];
+    const families = Array.isArray(config.familySpecs)
+      ? config.familySpecs.filter(spec => rawFamilies.includes(spec.family)).map(spec => spec.family)
+      : rawFamilies;
     if (!families.length) {
       errors.families = config.labels.validationFamiliesEmpty;
     } else if (typeof config.maxEntries === 'number' && families.length > config.maxEntries) {
@@ -178,6 +218,7 @@ limitations under the License.
       emptyExplanation.textContent = '';
       textCard.hidden = true;
       contentPre.textContent = '';
+      copyBtn.disabled = true;
       receiptNotice.hidden = true;
       receiptNotice.textContent = '';
       selectedCard.hidden = true;
@@ -185,6 +226,19 @@ limitations under the License.
       omittedCard.hidden = true;
       omittedBody.replaceChildren();
       boundaryEl.hidden = true;
+    }
+
+    function syncFamilyLimits() {
+      if (!Array.isArray(config.familySpecs) || typeof config.maxEntries !== 'number') return;
+      const checkedFamilies = familyInputs.filter(item => item.checked).map(item => item.value);
+      const limits = effectiveFamilyLimits(checkedFamilies, config.familySpecs, config.maxEntries);
+      for (const [family, limit] of Object.entries(limits)) {
+        const limitEl = root.querySelector(`[data-family-limit="${family}"]`);
+        if (limitEl) {
+          limitEl.textContent = `≤ ${formatNumber(limit)}`;
+          limitEl.dataset.effectiveLimit = String(limit);
+        }
+      }
     }
 
     function resetAll() {
@@ -199,6 +253,7 @@ limitations under the License.
       for (const checkbox of familyInputs) {
         checkbox.checked = defaults.has(checkbox.value);
       }
+      syncFamilyLimits();
       clearResults();
     }
 
@@ -564,9 +619,11 @@ limitations under the License.
         } else {
           setFieldError('families', '');
         }
+        syncFamilyLimits();
         markStaleOnEdit();
       });
     }
+    syncFamilyLimits();
     for (const presetBtn of root.querySelectorAll('[data-budget-preset]')) {
       presetBtn.addEventListener('click', () => {
         budgetInput.value = presetBtn.dataset.budgetPreset;
@@ -634,11 +691,21 @@ limitations under the License.
 
   document.addEventListener('htmx:load', mount);
   document.addEventListener('DOMContentLoaded', mount);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => {
+      for (const [, instance] of instances) {
+        instance.destroy();
+      }
+      instances.clear();
+    });
+  }
 
   if (typeof globalThis !== 'undefined') {
     globalThis.__powercontextContextPreview = {
       utf8ByteLength,
       parseIntegerBudget,
+      fitSectionLimits,
+      effectiveFamilyLimits,
       validateInputs,
       mount,
     };

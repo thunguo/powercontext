@@ -37,8 +37,10 @@ from powercontext.builtin.runtime.config import RuntimeConfig
 from powercontext.server.dashboard.api import DashboardAPI
 from powercontext.server.dashboard.context_preview import (
     DEFAULT_BUDGET_BYTES,
+    FAMILY_SPECS,
     MAX_BUDGET_BYTES,
     MIN_BUDGET_BYTES,
+    effective_family_limits,
     fit_section_limits,
     parse_preview_request,
 )
@@ -624,6 +626,79 @@ def test_real_signed_in_session_compares_4096_and_512_budgets_and_enforces_csrf(
         assert "Release project detailed runbook" in large_data["content"]
         assert token not in large.text
 
+        # Compare direct POST /v1/context/prepare (both with receipt and receipt-free)
+        # against the Dashboard preview to verify exact text and byte-count parity.
+        direct_with_receipt = client.post(
+            "/v1/context/prepare",
+            json={
+                "scope_id": scope,
+                "query": question,
+                "max_bytes": 4096,
+                "include_receipt": True,
+                "assembly": {"format": "markdown", "sections": [{"family": "memory", "limit": 3}]},
+            },
+            headers=auth_headers,
+        )
+        direct_no_receipt = client.post(
+            "/v1/context/prepare",
+            json={
+                "scope_id": scope,
+                "query": question,
+                "max_bytes": 4096,
+                "include_receipt": False,
+                "assembly": {"format": "markdown", "sections": [{"family": "memory", "limit": 3}]},
+            },
+            headers=auth_headers,
+        )
+        assert direct_with_receipt.status_code == 200, direct_with_receipt.text
+        assert direct_no_receipt.status_code == 200, direct_no_receipt.text
+        assert large_data["content"] == direct_with_receipt.json()["content"] == direct_no_receipt.json()["content"]
+        assert (
+            large_data["content_bytes"]
+            == direct_with_receipt.json()["content_bytes"]
+            == direct_no_receipt.json()["content_bytes"]
+        )
+
+        # Intermediate tight budget (960 B) shows partial/truncated selection while matching direct prepare.
+        tight = client.post(
+            "/dashboard/context-preview/run",
+            json={
+                "scope_id": scope,
+                "query": question,
+                "families": ["memory"],
+                "max_bytes": 960,
+            },
+            headers=ORIGIN,
+        )
+        assert tight.status_code == 200, tight.text
+        tight_data = tight.json()
+        direct_tight = client.post(
+            "/v1/context/prepare",
+            json={
+                "scope_id": scope,
+                "query": question,
+                "max_bytes": 960,
+                "include_receipt": False,
+                "assembly": {"format": "markdown", "sections": [{"family": "memory", "limit": 3}]},
+            },
+            headers=auth_headers,
+        )
+        assert direct_tight.status_code == 200, direct_tight.text
+        assert tight_data["status"] == "ready"
+        assert tight_data["content"] == direct_tight.json()["content"]
+        assert tight_data["content_bytes"] == direct_tight.json()["content_bytes"] <= 960
+        assert tight_data["content_bytes"] < large_data["content_bytes"]
+        assert (
+            len(tight_data["receipt"]["selected"]) < len(large_data["receipt"]["selected"])
+            or any(item["truncated"] for item in tight_data["receipt"]["selected"])
+            or any(
+                group["reason"] in {"no_fitting_truncation", "below_min_bytes"}
+                for group in tight_data["receipt"]["omitted"]
+            )
+        )
+
+        # Minimum valid budget (512 B) fits zero assembled items and reports explicit budget omission,
+        # matching direct POST /v1/context/prepare.
         small = client.post(
             "/dashboard/context-preview/run",
             json={
@@ -636,26 +711,33 @@ def test_real_signed_in_session_compares_4096_and_512_budgets_and_enforces_csrf(
         )
         assert small.status_code == 200, small.text
         small_data = small.json()
+        direct_512 = client.post(
+            "/v1/context/prepare",
+            json={
+                "scope_id": scope,
+                "query": question,
+                "max_bytes": 512,
+                "include_receipt": True,
+                "assembly": {"format": "markdown", "sections": [{"family": "memory", "limit": 3}]},
+            },
+            headers=auth_headers,
+        )
+        assert direct_512.status_code == 200, direct_512.text
+        direct_512_data = direct_512.json()
         assert small_data["budget_bytes"] == 512
-        assert small_data["content_bytes"] <= 512
+        assert small_data["status"] == direct_512_data["status"] == "empty"
+        assert small_data["content"] is None
+        assert small_data["content_bytes"] == direct_512_data["content_bytes"] == 0
         assert small_data["receipt_state"] == "available"
-        if small_data["status"] == "empty":
-            assert small_data["content"] is None
-            assert small_data["content_bytes"] == 0
-            assert small_data["empty_reason"]["kind"] == "budget_omission"
-            assert any(
-                reason in {"no_fitting_truncation", "below_min_bytes"}
-                for reason in small_data["empty_reason"]["reasons"]
-            )
-            assert any(
-                group["reason"] in {"no_fitting_truncation", "below_min_bytes"}
-                for group in small_data["receipt"]["omitted"]
-            )
-        else:
-            assert small_data["content_bytes"] < large_data["content_bytes"]
-            assert len(small_data["receipt"]["selected"]) < len(large_data["receipt"]["selected"]) or any(
-                item["truncated"] for item in small_data["receipt"]["selected"]
-            )
+        assert small_data["receipt"]["selected"] == []
+        assert small_data["empty_reason"]["kind"] == "budget_omission"
+        assert any(
+            reason in {"no_fitting_truncation", "below_min_bytes"} for reason in small_data["empty_reason"]["reasons"]
+        )
+        assert any(
+            group["reason"] in {"no_fitting_truncation", "below_min_bytes"}
+            for group in small_data["receipt"]["omitted"]
+        )
 
         # Also verify real no-matches empty classification on an unmatched question.
         unmatched = client.post(
@@ -770,6 +852,8 @@ def test_configured_context_assembly_max_entries_4_and_2_succeed_without_422(
         assert page.status_code == 200
         assert '"maxEntries": 4' in page.text
         assert "limits combined assembly sections to 4 entries" in page.text
+        assert 'data-family-limit="memory">≤ 2<' in page.text
+        assert 'data-family-limit="experience">≤ 2<' in page.text
 
         res = client.post(
             "/dashboard/context-preview/run",
@@ -809,7 +893,10 @@ def test_configured_context_assembly_max_entries_4_and_2_succeed_without_422(
         page = client.get("/dashboard/context-preview", params={"scope": scope, "lang": "en"})
         assert page.status_code == 200
         assert '"maxEntries": 2' in page.text
-        assert "<code>memory</code> · ≤ 2" in page.text
+        # Default selection checks both memory and experience, so SSR shows fitted limits (1 + 1 = 2).
+        assert 'data-family-limit="memory">≤ 1<' in page.text
+        assert 'data-family-limit="experience">≤ 1<' in page.text
+        assert effective_family_limits(("memory",), max_entries=2)["memory"] == 2
 
         res_mem = client.post(
             "/dashboard/context-preview/run",
@@ -958,6 +1045,12 @@ const config = {
   maxBudget: 32768,
   defaultBudget: 8000,
   defaultFamilies: ['memory', 'experience'],
+  familySpecs: [
+    { family: 'memory', limit: 3 },
+    { family: 'experience', limit: 2 },
+    { family: 'profile', limit: 1 },
+    { family: 'topic-memory', limit: 2 },
+  ],
   maxQueryChars: 8192,
   maxEntries: 2,
   labels: {
@@ -1018,6 +1111,10 @@ const famMemory = new FakeElement('input', { name: 'families' }); famMemory.valu
 const famExp = new FakeElement('input', { name: 'families' }); famExp.value = 'experience'; famExp.checked = true;
 const famProfile = new FakeElement('input', { name: 'families' }); famProfile.value = 'profile'; famProfile.checked = false;
 const famTopic = new FakeElement('input', { name: 'families' }); famTopic.value = 'topic-memory'; famTopic.checked = false;
+const limMemory = new FakeElement('span');
+const limExp = new FakeElement('span');
+const limProfile = new FakeElement('span');
+const limTopic = new FakeElement('span');
 const preset512 = new FakeElement('button'); preset512.dataset.budgetPreset = '512';
 const submitBtn = new FakeElement('button');
 const spinner = new FakeElement('span'); spinner.hidden = true;
@@ -1063,6 +1160,10 @@ const selectors = {
   '[data-error-for="query"]': errQuery,
   '[data-error-for="families"]': errFamilies,
   '[data-error-for="max_bytes"]': errBudget,
+  '[data-family-limit="memory"]': limMemory,
+  '[data-family-limit="experience"]': limExp,
+  '[data-family-limit="profile"]': limProfile,
+  '[data-family-limit="topic-memory"]': limTopic,
   '[data-preview-results]': results,
   '[data-preview-stale]': staleBanner,
   '[data-preview-error]': errorBox,
@@ -1126,6 +1227,17 @@ eval(fs.readFileSync(process.argv[1], 'utf8'));
 for (const fn of (docListeners.get('DOMContentLoaded') || [])) fn();
 
 (async () => {
+  // 0. Shared per-family limit parity with server fit_section_limits across caps.
+  const api = globalThis.__powercontextContextPreview;
+  const specs = config.familySpecs;
+  const serverCases = JSON.parse(process.argv[2]);
+  for (const [families, maxEntries, expected] of serverCases) {
+    assert.deepStrictEqual(api.fitSectionLimits(families, specs, maxEntries), expected);
+  }
+  // Initial mount with maxEntries=2 and [memory, experience] shows fitted limits 1 & 1.
+  assert.strictEqual(limMemory.textContent, '≤ 1');
+  assert.strictEqual(limExp.textContent, '≤ 1');
+
   // 1. Mount & edits send zero requests.
   assert.strictEqual(fetchCalls.length, 0);
   queryInput.value = '   ';
@@ -1171,12 +1283,19 @@ for (const fn of (docListeners.get('DOMContentLoaded') || [])) fn();
   form.dispatch('submit', { preventDefault() {} });
   assert.strictEqual(fetchCalls.length, 0);
 
-  // Unchecking back within maxEntries clears the constraint immediately.
+  // Unchecking back within maxEntries clears the constraint immediately,
+  // and selecting only memory updates its effective limit from ≤ 1 to ≤ 2.
   famProfile.checked = false;
   famProfile.dispatch('change');
   assert.strictEqual(errFamilies.hidden, true);
   assert.strictEqual(errFamilies.classList.contains('d-block'), false);
   assert.strictEqual(familiesFieldset.getAttribute('aria-invalid'), 'false');
+  assert.strictEqual(limMemory.textContent, '≤ 1');
+  assert.strictEqual(limExp.textContent, '≤ 1');
+
+  famExp.checked = false;
+  famExp.dispatch('change');
+  assert.strictEqual(limMemory.textContent, '≤ 2');
 
   // 3. Valid submission #1 (kept pending to test late response suppression!).
   queryInput.value = 'How do we release?';
@@ -1272,9 +1391,42 @@ for (const fn of (docListeners.get('DOMContentLoaded') || [])) fn();
   assert.strictEqual(selectedCard.hidden, true);
   assert.strictEqual(omittedCard.hidden, true);
 
+  // 5b. 512 B empty result renders budget explanation, disables copy, and shows omitted table.
+  form.dispatch('submit', { preventDefault() {} });
+  assert.strictEqual(fetchCalls.length, 4);
+  fetchCalls[3].resolve({
+    status: 200,
+    ok: true,
+    json: async () => ({
+      scope_id: 'scope-a',
+      status: 'empty',
+      content: null,
+      content_bytes: 0,
+      budget_bytes: 512,
+      empty_reason: { kind: 'budget_omission', reasons: ['no_fitting_truncation'] },
+      receipt_state: 'available',
+      receipt: {
+        receipt_id: 'rcpt-512',
+        selected: [],
+        omitted: [{ family: 'atomic-memory', reason: 'no_fitting_truncation', count: 2 }],
+      },
+    }),
+  });
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(resultStatusEl.dataset.resultStatus, 'empty');
+  assert.strictEqual(bytesSummaryEl.textContent, '0 / 512 B');
+  assert.strictEqual(emptyExplanation.hidden, false);
+  assert.strictEqual(emptyExplanation.dataset.emptyKind, 'budget_omission');
+  assert.ok(emptyExplanation.textContent.includes('no_fitting_truncation'));
+  assert.strictEqual(textCard.hidden, true);
+  assert.strictEqual(copyBtn.disabled, true);
+  assert.strictEqual(selectedCard.hidden, false);
+  assert.strictEqual(omittedCard.hidden, false);
+  assert.strictEqual(omittedBody.children.length, 1);
+
   // 6. Access denied (403) renders distinct error box (not empty summary).
   form.dispatch('submit', { preventDefault() {} });
-  fetchCalls[3].resolve({
+  fetchCalls[4].resolve({
     status: 403,
     ok: false,
     json: async () => ({ error: { code: 'forbidden', request_id: 'req-403' } }),
@@ -1287,17 +1439,19 @@ for (const fn of (docListeners.get('DOMContentLoaded') || [])) fn();
   // 7. Scope change clears inputs, hides results, and aborts any in-flight request.
   queryInput.value = 'Old scope question';
   form.dispatch('submit', { preventDefault() {} });
-  assert.strictEqual(fetchCalls.length, 5);
+  assert.strictEqual(fetchCalls.length, 6);
   for (const fn of (docListeners.get('htmx:beforeRequest') || [])) {
     fn({ detail: { target: workspace, pathInfo: { finalRequestPath: '/dashboard/context-preview?scope=scope-b' } } });
   }
   assert.strictEqual(queryInput.value, '');
   assert.strictEqual(budgetInput.value, '8000');
+  assert.strictEqual(limMemory.textContent, '≤ 1');
+  assert.strictEqual(limExp.textContent, '≤ 1');
   assert.strictEqual(results.hidden, true);
-  assert.strictEqual(fetchCalls[4].opts.signal.aborted, true);
+  assert.strictEqual(fetchCalls[5].opts.signal.aborted, true);
 
   // Late response from old scope cannot repopulate the cleared view.
-  fetchCalls[4].resolve({
+  fetchCalls[5].resolve({
     status: 200,
     ok: true,
     json: async () => ({
@@ -1316,8 +1470,18 @@ for (const fn of (docListeners.get('DOMContentLoaded') || [])) fn();
 })().catch(err => { console.error(err); process.exit(1); });
 """
 
+    server_cases = [
+        (list(families), max_entries, fit_section_limits(families, max_entries=max_entries))
+        for families in (
+            ("memory",),
+            ("memory", "experience"),
+            ("topic-memory", "memory"),
+            tuple(family for family, _ in FAMILY_SPECS),
+        )
+        for max_entries in (1, 2, 3, 4, 6, 8, 16)
+    ]
     result = subprocess.run(
-        [node, "-e", harness, str(script_path)],
+        [node, "-e", harness, str(script_path), json.dumps(server_cases)],
         capture_output=True,
         text=True,
         check=False,

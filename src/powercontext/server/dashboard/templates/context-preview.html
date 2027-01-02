@@ -37,7 +37,7 @@ limitations under the License.
     <div class="card-body">
       <div class="mb-3">
         <label class="form-label required" for="preview-query">{{ t.context_preview_question }}</label>
-        <textarea class="form-control" id="preview-query" name="query" rows="3" maxlength="8192" placeholder="{{ t.context_preview_question_placeholder }}" aria-describedby="preview-query-hint preview-query-error"></textarea>
+        <textarea class="form-control" id="preview-query" name="query" rows="3" maxlength="{{ context_preview.max_query_chars }}" placeholder="{{ t.context_preview_question_placeholder }}" aria-describedby="preview-query-hint preview-query-error"></textarea>
         <div class="form-hint" id="preview-query-hint">{{ t.context_preview_question_hint }}</div>
         <div class="invalid-feedback" id="preview-query-error" data-error-for="query" role="alert" hidden></div>
       </div>
@@ -50,7 +50,7 @@ limitations under the License.
             <input class="form-check-input" type="checkbox" id="preview-family-{{ family }}" name="families" value="{{ family }}" {% if family in context_preview.default_families %}checked{% endif %}>
             <span>
               <span class="d-block fw-medium">{{ t['context_preview_family_' ~ family] }}</span>
-              <span class="d-block small text-secondary"><code>{{ family }}</code> · ≤ {{ limit }}</span>
+              <span class="d-block small text-secondary"><code>{{ family }}</code> · <span data-family-limit="{{ family }}">≤ {{ limit }}</span></span>
             </span>
           </label>
           {% endfor %}
@@ -177,6 +177,7 @@ limitations under the License.
     'maxBudget': context_preview.max_budget,
     'defaultBudget': context_preview.default_budget,
     'defaultFamilies': context_preview.default_families,
+    'familySpecs': context_preview.family_defaults,
     'maxQueryChars': context_preview.max_query_chars,
     'maxEntries': context_preview.max_entries,
     'labels': {

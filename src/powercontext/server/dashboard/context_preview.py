@@ -31,6 +31,10 @@ from powercontext.server.dashboard.api import DashboardAPI, ReadError
 from powercontext.server.dashboard.presenters import artifact_destination
 from powercontext.server.dashboard.session import same_origin
 
+# ---------------------------------------------------------------------------
+# Policy & shared per-family section limits
+# ---------------------------------------------------------------------------
+
 MIN_BUDGET_BYTES = 512
 MAX_BUDGET_BYTES = 32768
 DEFAULT_BUDGET_BYTES = 8000
@@ -107,16 +111,17 @@ def fit_section_limits(
     selected_families: tuple[str, ...],
     max_entries: int = DEFAULT_MAX_ENTRIES,
 ) -> list[dict[str, Any]] | None:
-    """Fit selected family section limits to max_entries while keeping defaults when they fit."""
-    if max_entries < 1 or len(selected_families) > max_entries:
+    """Fit selected family section limits to max_entries in canonical FAMILY_SPECS order."""
+    selected_set = set(selected_families)
+    ordered = [(family, limit) for family, limit in FAMILY_SPECS if family in selected_set]
+    if max_entries < 1 or len(ordered) > max_entries:
         return None
-    spec_map = dict(FAMILY_SPECS)
-    defaults = [spec_map[family] for family in selected_families]
+    defaults = [limit for _, limit in ordered]
     if sum(defaults) <= max_entries:
-        return [{"family": family, "limit": limit} for family, limit in zip(selected_families, defaults, strict=True)]
+        return [{"family": family, "limit": limit} for family, limit in ordered]
 
-    limits = [1] * len(selected_families)
-    remaining = max_entries - len(selected_families)
+    limits = [1] * len(ordered)
+    remaining = max_entries - len(ordered)
     while remaining > 0:
         progressed = False
         for index, cap in enumerate(defaults):
@@ -126,12 +131,24 @@ def fit_section_limits(
                 progressed = True
         if not progressed:
             break
-    return [{"family": family, "limit": limit} for family, limit in zip(selected_families, limits, strict=True)]
+    return [{"family": family, "limit": limit} for (family, _), limit in zip(ordered, limits, strict=True)]
+
+
+def effective_family_limits(
+    selected_families: tuple[str, ...],
+    max_entries: int = DEFAULT_MAX_ENTRIES,
+) -> dict[str, int]:
+    """Return the effective per-family display limit for each family under max_entries."""
+    fitted = fit_section_limits(selected_families, max_entries=max_entries)
+    fitted_map = {} if fitted is None else {item["family"]: item["limit"] for item in fitted}
+    return {family: fitted_map.get(family, min(limit, max_entries)) for family, limit in FAMILY_SPECS}
 
 
 def page_context(request: Request) -> dict[str, Any]:
     """Build template context for GET /dashboard/context-preview."""
     max_entries = configured_max_entries(request)
+    default_families = DEFAULT_FAMILIES[:max_entries]
+    initial_limits = effective_family_limits(default_families, max_entries=max_entries)
     return {
         "min_budget": MIN_BUDGET_BYTES,
         "max_budget": MAX_BUDGET_BYTES,
@@ -139,9 +156,15 @@ def page_context(request: Request) -> dict[str, Any]:
         "max_query_chars": MAX_QUERY_CHARS,
         "max_entries": max_entries,
         "default_total_entries": DEFAULT_MAX_ENTRIES,
-        "family_specs": tuple((family, min(limit, max_entries)) for family, limit in FAMILY_SPECS),
-        "default_families": DEFAULT_FAMILIES[:max_entries],
+        "family_specs": tuple((family, initial_limits[family]) for family, _ in FAMILY_SPECS),
+        "family_defaults": [{"family": family, "limit": limit} for family, limit in FAMILY_SPECS],
+        "default_families": default_families,
     }
+
+
+# ---------------------------------------------------------------------------
+# Request validation & POST /v1/context/prepare payload builder
+# ---------------------------------------------------------------------------
 
 
 def parse_preview_request(
@@ -192,6 +215,11 @@ def parse_preview_request(
         },
     }
     return prepare_payload, requested_families, {}
+
+
+# ---------------------------------------------------------------------------
+# Receipt validation, empty-cause classification & response projection
+# ---------------------------------------------------------------------------
 
 
 def _validate_receipt(raw_receipt: Any, prepared: PreparedContext) -> PreparedContextReceipt:
@@ -339,6 +367,11 @@ def project_preview_response(
         "receipt": None if receipt is None else _project_receipt(receipt, ctx),
         "request_id": request_id,
     }
+
+
+# ---------------------------------------------------------------------------
+# HTTP endpoint
+# ---------------------------------------------------------------------------
 
 
 def _json_response(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
