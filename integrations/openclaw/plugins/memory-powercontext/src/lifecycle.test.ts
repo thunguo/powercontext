@@ -1598,30 +1598,35 @@ describe("OpenClaw capture-path operational message filtering (#3398)", () => {
     ]);
   });
 
-  it("runs full-input privacy checks before stripping operational blocks", async () => {
+  it("runs full-input privacy checks before stripping operational blocks on both agent_end and before_compaction", async () => {
     const harness = createLifecycleHarness();
     const agentEnd = harness.hooks.get("agent_end")!;
+    const beforeCompaction = harness.hooks.get("before_compaction")!;
+    const secretInMeta = [
+      "<untrusted_metadata>",
+      "OPENAI_API_KEY=sk-testsecretvalue1234567890",
+      "</untrusted_metadata>",
+      "The user likes tea.",
+    ].join("\n");
 
     await agentEnd(
       {
         success: true,
         runId: "run-secret-in-meta",
-        messages: [
-          {
-            role: "user",
-            content: [
-              "<untrusted_metadata>",
-              "OPENAI_API_KEY=sk-testsecretvalue1234567890",
-              "</untrusted_metadata>",
-              "The user likes tea.",
-            ].join("\n"),
-          },
-        ],
+        messages: [{ role: "user", content: secretInMeta }],
+      },
+      sessionContext,
+    );
+    await beforeCompaction(
+      {
+        messageCount: 1,
+        messages: [{ role: "user", content: secretInMeta }],
       },
       sessionContext,
     );
 
     expect(harness.capturedContents).toEqual([]);
+    expect(harness.flushScopes).toEqual([]);
   });
 
   it("handles real OpenClaw 2026.8.1 timestamped mixed turns and heartbeat polls on both capture hooks without changing recall", async () => {
@@ -1668,6 +1673,8 @@ describe("OpenClaw capture-path operational message filtering (#3398)", () => {
     const beforeCompaction = harness.hooks.get("before_compaction")!;
 
     const tildeFence = "~~~\nHEARTBEAT_OK\n~~~";
+    const indentedCode = "    HEARTBEAT_OK\n    Current time: 2026-12-31 09:00 UTC";
+    const inlineBacktickWithNotification = "We ignore `HEARTBEAT_OK` messages.\nHEARTBEAT_OK";
     const multilineQuote = 'She pasted:\n"\nHEARTBEAT_OK\n"';
     const currentTimeQuestion = "Current time: should I display UTC or the user's local time?";
     const sessionStatusQuestion = "Session status: should we expire idle sessions after 30 minutes?";
@@ -1676,6 +1683,8 @@ describe("OpenClaw capture-path operational message filtering (#3398)", () => {
 
     const inputs = [
       tildeFence,
+      indentedCode,
+      inlineBacktickWithNotification,
       multilineQuote,
       currentTimeQuestion,
       sessionStatusQuestion,
@@ -1696,6 +1705,10 @@ describe("OpenClaw capture-path operational message filtering (#3398)", () => {
     const expected = [
       `User: ${tildeFence}`,
       `User: ${tildeFence}`,
+      `User: ${indentedCode}`,
+      `User: ${indentedCode}`,
+      "User: We ignore `HEARTBEAT_OK` messages.",
+      "User: We ignore `HEARTBEAT_OK` messages.",
       `User: ${multilineQuote}`,
       `User: ${multilineQuote}`,
       `User: ${currentTimeQuestion}`,

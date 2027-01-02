@@ -17,8 +17,9 @@
 // Conservative OpenClaw capture-path filter.
 // Removes recognized host operational wrappers, standard PowerContext prepared-context
 // blocks, leading envelope timestamps, and unambiguous standalone operational lines
-// before creating Content Sources, while preserving fenced blocks, blockquotes,
-// quoted regions, genuine user questions, and untouched whitespace verbatim.
+// before creating Content Sources, while preserving fenced/indented code blocks,
+// inline code spans, blockquotes, quoted regions, genuine user questions, and
+// untouched whitespace verbatim.
 
 const XML_OPERATIONAL_TAGS = [
   "powercontext_memory",
@@ -53,8 +54,10 @@ const ACTIVE_MEMORY_HEADER_RE = /^[ \t]*Context:[ \t]*$/u;
 const ACTIVE_MEMORY_OPEN_RE = /^[ \t]*<active_memory_plugin>[ \t]*$/u;
 const ACTIVE_MEMORY_CLOSE_RE = /^[ \t]*<\/active_memory_plugin>[ \t]*$/u;
 
+const INDENTED_CODE_LINE_RE = /^(?: {4}| {0,3}\t)/u;
 const BLOCKQUOTE_LINE_RE = /^[ \t]*>/u;
-const FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/u;
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/u;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/u;
 
 const LEADING_BRACKET_PREFIX_RE = /^[ \t]*\[([^\r\n\]]+)\](?:[ \t]+|$)/u;
 const PURE_ENVELOPE_TIMESTAMP_RE =
@@ -243,16 +246,12 @@ function matchOpeningFence(line: string): { char: "`" | "~"; length: number } | 
 }
 
 function isClosingFence(line: string, fence: { char: "`" | "~"; length: number }): boolean {
-  const trimmed = line.trim();
-  if (trimmed.length < fence.length) {
+  const match = line.match(FENCE_CLOSE_RE);
+  if (!match) {
     return false;
   }
-  for (let i = 0; i < trimmed.length; i++) {
-    if (trimmed[i] !== fence.char) {
-      return false;
-    }
-  }
-  return true;
+  const marker = match[1];
+  return marker[0] === fence.char && marker.length >= fence.length;
 }
 
 function findFencedBlockEnd(
@@ -492,36 +491,45 @@ function findQuoteClose(
   return undefined;
 }
 
-function skipInlineCodeSpan(text: string, col: number): number {
-  let ticks = 0;
-  while (col + ticks < text.length && text[col + ticks] === "`") {
-    ticks += 1;
-  }
-  let probe = col + ticks;
-  while (probe < text.length) {
-    if (text[probe] === "`") {
-      let run = 0;
-      while (probe + run < text.length && text[probe + run] === "`") {
-        run += 1;
-      }
-      if (run === ticks) {
-        return probe + run;
-      }
-      probe += run;
-      continue;
+function findInlineCodeClose(
+  lines: readonly string[],
+  startLine: number,
+  startText: string,
+  startCol: number,
+  ticks: number,
+): { line: number; nextCol: number } | undefined {
+  for (let lineIndex = startLine; lineIndex < lines.length; lineIndex++) {
+    const text = lineIndex === startLine ? startText : lines[lineIndex];
+    // CommonMark inline code spans cannot cross blank lines (paragraph boundaries).
+    if (lineIndex > startLine && text.trim() === "") {
+      return undefined;
     }
-    probe += 1;
+    let col = lineIndex === startLine ? startCol : 0;
+    while (col < text.length) {
+      if (text[col] === "`") {
+        let run = 0;
+        while (col + run < text.length && text[col + run] === "`") {
+          run += 1;
+        }
+        if (run === ticks) {
+          return { line: lineIndex, nextCol: col + run };
+        }
+        col += run;
+        continue;
+      }
+      col += 1;
+    }
   }
-  return col + ticks;
+  return undefined;
 }
 
 /**
- * If `firstLine` opens a quotation that closes on a later line, returns the
- * index of the line where the quotation (including any chained multiline
- * quotation opened on the closing line) ends. Returns `undefined` when all
- * quotations close on `startIndex` or remain unmatched through EOF.
+ * If `firstLine` opens a quotation or inline code span that closes on a later
+ * line, returns the index of the line where the protected region (including
+ * any chained multiline region opened on the closing line) ends. Returns
+ * `undefined` when all spans close on `startIndex` or remain unmatched.
  */
-function findMultilineQuoteEnd(
+function findMultilineProtectedEnd(
   lines: readonly string[],
   startIndex: number,
   firstLine: string,
@@ -537,7 +545,23 @@ function findMultilineQuoteEnd(
       continue;
     }
     if (currentText[col] === "`") {
-      col = skipInlineCodeSpan(currentText, col);
+      let ticks = 0;
+      while (col + ticks < currentText.length && currentText[col + ticks] === "`") {
+        ticks += 1;
+      }
+      const closed = findInlineCodeClose(lines, currentLine, currentText, col + ticks, ticks);
+      if (!closed) {
+        col += ticks;
+        continue;
+      }
+      if (closed.line > currentLine) {
+        protectedEnd = closed.line;
+        currentLine = closed.line;
+        currentText = lines[currentLine];
+        col = closed.nextCol;
+        continue;
+      }
+      col = closed.nextCol;
       continue;
     }
     const opened = matchOpeningQuote(currentText, col);
@@ -633,6 +657,13 @@ export function filterOpenClawCaptureText(raw: string): string | undefined {
       continue;
     }
 
+    if (INDENTED_CODE_LINE_RE.test(rawLine)) {
+      tagged.push({ text: rawLine, removed: false });
+      atLeadingBoundary = false;
+      index += 1;
+      continue;
+    }
+
     if (BLOCKQUOTE_LINE_RE.test(rawLine)) {
       tagged.push({ text: rawLine, removed: false });
       atLeadingBoundary = false;
@@ -694,14 +725,14 @@ export function filterOpenClawCaptureText(raw: string): string | undefined {
       continue;
     }
 
-    const quoteEnd = findMultilineQuoteEnd(lines, index, line);
-    if (quoteEnd !== undefined) {
+    const protectedEnd = findMultilineProtectedEnd(lines, index, line);
+    if (protectedEnd !== undefined) {
       tagged.push({ text: line, removed: false });
-      for (let k = index + 1; k <= quoteEnd; k++) {
+      for (let k = index + 1; k <= protectedEnd; k++) {
         tagged.push({ text: lines[k], removed: false });
       }
       atLeadingBoundary = false;
-      index = quoteEnd + 1;
+      index = protectedEnd + 1;
       continue;
     }
 
@@ -715,7 +746,7 @@ export function filterOpenClawCaptureText(raw: string): string | undefined {
     return undefined;
   }
   if (!removedAny) {
-    return raw.trim();
+    return INDENTED_CODE_LINE_RE.test(result) ? result : raw.trim();
   }
   return result;
 }

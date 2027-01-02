@@ -19,7 +19,7 @@ import { createHash, type Hash } from "node:crypto";
 import { asOptionalRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { filterOpenClawCaptureText } from "./capture-filter.js";
 
-function textBlocks(message: unknown): { role: string; text: string } | undefined {
+function textBlocks(message: unknown, trim = true): { role: string; text: string } | undefined {
   const record = asOptionalRecord(message);
   if (!record) {
     return undefined;
@@ -28,21 +28,24 @@ function textBlocks(message: unknown): { role: string; text: string } | undefine
   if (role !== "user" && role !== "assistant") {
     return undefined;
   }
+  let raw: string;
   if (typeof record.content === "string") {
-    const text = record.content.trim();
-    return text ? { role, text } : undefined;
-  }
-  if (!Array.isArray(record.content)) {
+    raw = record.content;
+  } else if (Array.isArray(record.content)) {
+    raw = record.content
+      .flatMap((block) => {
+        const value = asOptionalRecord(block);
+        return value?.type === "text" && typeof value.text === "string" ? [value.text] : [];
+      })
+      .join("\n");
+  } else {
     return undefined;
   }
-  const text = record.content
-    .flatMap((block) => {
-      const value = asOptionalRecord(block);
-      return value?.type === "text" && typeof value.text === "string" ? [value.text] : [];
-    })
-    .join("\n")
-    .trim();
-  return text ? { role, text } : undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  return { role, text: trim ? trimmed : raw };
 }
 
 export function latestUserText(messages: unknown[], fallback?: string): string | undefined {
@@ -58,7 +61,8 @@ export function latestUserText(messages: unknown[], fallback?: string): string |
 
 export function captureTranscript(messages: unknown[], maxChars: number): string | undefined {
   for (let index = messages.length - 1; index >= 0; index--) {
-    const part = textBlocks(messages[index]);
+    // Pass untrimmed text so leading 4-space/tab indented code reaches the classifier intact.
+    const part = textBlocks(messages[index], false);
     if (!part || part.role !== "user") {
       continue;
     }

@@ -292,4 +292,66 @@ describe("OpenClaw capture filter", () => {
     ];
     expect(captureTranscript(mixedBlocks, 4000)).toBe("User: Remember I use pnpm for frontend work.");
   });
+
+  it("preserves 4-space and tab indented code blocks before trimming while still dropping 0-3 space operational lines", () => {
+    const indentedCases = [
+      "    HEARTBEAT_OK",
+      "\tHEARTBEAT_OK",
+      "    Current time: 2026-12-31 09:00 UTC",
+      "    HEARTBEAT_OK\n    Current time: 2026-12-31 09:00 UTC",
+      "    <powercontext_memory>\n    recalled fact\n    </powercontext_memory>",
+    ];
+
+    for (const text of indentedCases) {
+      expect(filterOpenClawCaptureText(text), `expected indented preserved: ${text}`).toBe(text);
+      expect(captureTranscript([{ role: "user", content: text }], 4000)).toBe(`User: ${text}`);
+      expect(
+        captureTranscript([{ role: "user", content: [{ type: "text", text }] }], 4000),
+      ).toBe(`User: ${text}`);
+    }
+
+    // Indented code followed by a top-level host notification keeps the indented code and drops the notification.
+    const indentedThenNotification = [
+      "Example:",
+      "",
+      "    HEARTBEAT_OK",
+      "    Current time: 2026-12-31 09:00 UTC",
+      "",
+      "HEARTBEAT_OK",
+    ].join("\n");
+    expect(filterOpenClawCaptureText(indentedThenNotification)).toBe(
+      ["Example:", "", "    HEARTBEAT_OK", "    Current time: 2026-12-31 09:00 UTC"].join("\n"),
+    );
+
+    // 0-3 spaces are not CommonMark indented code blocks, so padded operational lines are still dropped.
+    expect(filterOpenClawCaptureText("   HEARTBEAT_OK")).toBeUndefined();
+    expect(captureTranscript([{ role: "user", content: "  HEARTBEAT_OK  " }], 4000)).toBeUndefined();
+
+    // A 4-space indented fence inside a fenced code block does not close the outer fence early.
+    const nestedIndentedFence = ["```markdown", "    ```", "HEARTBEAT_OK", "```"].join("\n");
+    expect(filterOpenClawCaptureText(nestedIndentedFence)).toBe(nestedIndentedFence);
+  });
+
+  it("keeps inline backtick examples verbatim while dropping following standalone host notifications", () => {
+    expect(filterOpenClawCaptureText("We ignore `HEARTBEAT_OK` messages.\nHEARTBEAT_OK")).toBe(
+      "We ignore `HEARTBEAT_OK` messages.",
+    );
+    expect(
+      filterOpenClawCaptureText(
+        "We ignore `Current time: 2026-12-31 09:00 UTC` banners.\nCurrent time: 2026-12-31 09:00 UTC",
+      ),
+    ).toBe("We ignore `Current time: 2026-12-31 09:00 UTC` banners.");
+    expect(filterOpenClawCaptureText("Use `` `HEARTBEAT_OK` `` in docs.\nHEARTBEAT_OK")).toBe(
+      "Use `` `HEARTBEAT_OK` `` in docs.",
+    );
+    expect(filterOpenClawCaptureText("We ignore `\"HEARTBEAT_OK` tokens.\nHEARTBEAT_OK\nAnd \"hello\".")).toBe(
+      "We ignore `\"HEARTBEAT_OK` tokens.\nAnd \"hello\".",
+    );
+    expect(filterOpenClawCaptureText("Check `multi-line\nHEARTBEAT_OK` span.\nHEARTBEAT_OK")).toBe(
+      "Check `multi-line\nHEARTBEAT_OK` span.",
+    );
+    expect(filterOpenClawCaptureText("Stray ` in para 1.\n\nHEARTBEAT_OK\n\nAnother ` in para 2.")).toBe(
+      "Stray ` in para 1.\n\nAnother ` in para 2.",
+    );
+  });
 });
