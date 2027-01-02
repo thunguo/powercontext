@@ -497,13 +497,8 @@ def check_gateway_loop_command(
 
     from powercontext.server.configuration import resolve_server_environment_file
     from powercontext.server.gateway_loop_check import (
-        CHECKED_ROUTE_BACKGROUND_GENERATION,
-        CheckStatus,
-        CoreRouteSummary,
-        GatewayLoopCheckResult,
-        GatewayTargetSummary,
-        RouteAssessment,
         check_gateway_capture_loop,
+        conflicting_config_sources_result,
         format_text_report,
     )
 
@@ -511,16 +506,9 @@ def check_gateway_loop_command(
     emit_json = json_output or bool(getattr(root_overrides, "json_output", False))
 
     if env_file is not None and no_env_file:
-        result = GatewayLoopCheckResult(
-            status=CheckStatus.INVALID_CONFIGURATION,
-            reason="conflicting_config_sources",
+        result = conflicting_config_sources_result(
             summary="Invalid input: --env-file cannot be combined with --no-env-file.",
-            checked_route=CHECKED_ROUTE_BACKGROUND_GENERATION,
-            route_assessment=RouteAssessment.UNKNOWN,
-            core=CoreRouteSummary(config_source="invalid"),
-            gateway=GatewayTargetSummary(),
-            operator_actions=("Pass either --env-file or --no-env-file, not both.",),
-            limitations=("This check applies only to the Core background generation route.",),
+            action="Pass either --env-file or --no-env-file, not both.",
         )
     else:
         selected_env_file = resolve_server_environment_file(env_file, discover=not no_env_file)

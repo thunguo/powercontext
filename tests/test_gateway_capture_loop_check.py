@@ -16,14 +16,20 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 import httpx2
+import httpx2._utils
 import pytest
+from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 from openai._models import FinalRequestOptions
 from pydantic import SecretStr
+from pydantic_ai.providers.azure import AzureProvider
+from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.ollama import OllamaProvider
 from typer.testing import CliRunner, Result
 
 import powercontext.cli.config as config_cli
@@ -59,8 +65,17 @@ def _clean_ambient_provider_and_proxy_env(monkeypatch: pytest.MonkeyPatch) -> No
             in {
                 "OPENAI_BASE_URL",
                 "OPENAI_CUSTOM_HEADERS",
+                "OPENAI_API_VERSION",
                 "ANTHROPIC_BASE_URL",
                 "ANTHROPIC_CUSTOM_HEADERS",
+                "AZURE_OPENAI_ENDPOINT",
+                "AZURE_OPENAI_API_KEY",
+                "OLLAMA_BASE_URL",
+                "VLLM_BASE_URL",
+                "MOONSHOTAI_BASE_URL",
+                "SAMBANOVA_BASE_URL",
+                "GITHUB_COPILOT_API_BASE",
+                "SYSTEM_ONE_BASE_URL",
                 "REQUEST_METHOD",
             }
             or upper.endswith("_PROXY")
@@ -1077,3 +1092,385 @@ def test_matching_gateway_endpoint_with_active_proxy_is_unresolved_and_respects_
     )
     assert https_only.status is CheckStatus.POTENTIAL_FEEDBACK_LOOP
     assert https_only.core.proxy_env_vars == ()
+
+
+@pytest.mark.parametrize(
+    ("proxy_env", "target_url", "expected_proxied", "expected_proxy_vars"),
+    [
+        # `.localhost` matches subdomains only, NOT bare `localhost`, in httpx2.
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": ".localhost"},
+            "http://localhost:8787/gateway/v1",
+            True,
+            ("HTTP_PROXY",),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": ".localhost"},
+            "http://sub.localhost:8787/gateway/v1",
+            False,
+            (),
+        ),
+        # Bare `localhost` bypasses bare `localhost` only, NOT subdomains.
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "localhost"},
+            "http://localhost:8787/gateway/v1",
+            False,
+            (),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "localhost"},
+            "http://sub.localhost:8787/gateway/v1",
+            True,
+            ("HTTP_PROXY",),
+        ),
+        # Scheme-qualified NO_PROXY matches exact host + scheme only (not subdomains or other schemes).
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "http://example.internal"},
+            "http://example.internal/gateway/v1",
+            False,
+            (),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "http://example.internal"},
+            "http://sub.example.internal/gateway/v1",
+            True,
+            ("HTTP_PROXY",),
+        ),
+        (
+            {
+                "HTTP_PROXY": "http://127.0.0.1:9999",
+                "HTTPS_PROXY": "http://127.0.0.1:9999",
+                "NO_PROXY": "http://example.internal",
+            },
+            "https://example.internal/gateway/v1",
+            True,
+            ("HTTPS_PROXY",),
+        ),
+        (
+            {"HTTPS_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "https://example.internal"},
+            "https://example.internal/gateway/v1",
+            False,
+            (),
+        ),
+        (
+            {"HTTPS_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "https://example.internal"},
+            "https://sub.example.internal/gateway/v1",
+            True,
+            ("HTTPS_PROXY",),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "https://example.internal"},
+            "http://example.internal/gateway/v1",
+            True,
+            ("HTTP_PROXY",),
+        ),
+        # Bare domain matches root and subdomains; leading dot matches subdomains only.
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "example.internal"},
+            "http://example.internal/gateway/v1",
+            False,
+            (),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "example.internal"},
+            "http://sub.example.internal/gateway/v1",
+            False,
+            (),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": ".example.internal"},
+            "http://example.internal/gateway/v1",
+            True,
+            ("HTTP_PROXY",),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": ".example.internal"},
+            "http://sub.example.internal/gateway/v1",
+            False,
+            (),
+        ),
+        # Scheme + port NO_PROXY distinguishes matching vs non-matching port.
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "http://example.internal:8787"},
+            "http://example.internal:8787/gateway/v1",
+            False,
+            (),
+        ),
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "NO_PROXY": "http://example.internal:8787"},
+            "http://example.internal:8080/gateway/v1",
+            True,
+            ("HTTP_PROXY",),
+        ),
+        # CGI REQUEST_METHOD suppresses uppercase HTTP_PROXY while preserving lowercase http_proxy.
+        (
+            {"HTTP_PROXY": "http://127.0.0.1:9999", "REQUEST_METHOD": "GET"},
+            "http://localhost:8787/gateway/v1",
+            False,
+            (),
+        ),
+        (
+            {
+                "HTTP_PROXY": "http://127.0.0.1:9999",
+                "http_proxy": "http://127.0.0.1:9998",
+                "REQUEST_METHOD": "GET",
+            },
+            "http://localhost:8787/gateway/v1",
+            True,
+            ("http_proxy",),
+        ),
+    ],
+)
+def test_no_proxy_localhost_and_scheme_qualified_rules_match_real_httpx2(
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_env: dict[str, str],
+    target_url: str,
+    expected_proxied: bool,
+    expected_proxy_vars: tuple[str, ...],
+) -> None:
+    # Isolate real httpx2 from host OS system proxies so it evaluates only the test environment.
+    monkeypatch.setattr(httpx2._utils, "getproxies", urllib.request.getproxies_environment)
+    for key, value in proxy_env.items():
+        monkeypatch.setenv(key, value)
+
+    real_client = httpx2.AsyncClient()
+    real_proxied = real_client._transport_for_url(httpx2.URL(f"{target_url}/chat/completions")) is not (
+        real_client._transport
+    )
+    assert real_proxied is expected_proxied
+
+    result = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "openai-chat:local-fixture",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL": target_url,
+            **proxy_env,
+        },
+        gateway_url=target_url,
+        gateway_capture="on",
+    )
+    assert result.core.proxy_env_vars == expected_proxy_vars
+    if expected_proxied:
+        assert result.status is CheckStatus.INSUFFICIENT_INFORMATION
+        assert result.reason == "proxy_routing_unresolved"
+        assert result.route_assessment is RouteAssessment.UNRESOLVED
+    else:
+        assert result.status is CheckStatus.POTENTIAL_FEEDBACK_LOOP
+        assert result.reason == "gateway_capture_without_internal_turn_header"
+        assert result.route_assessment is RouteAssessment.MATCHES_GATEWAY
+
+
+def test_multi_provider_endpoint_precedence_matches_real_providers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Azure OpenAI v1 endpoint wins over OPENAI_BASE_URL and detects Gateway route.
+    azure_gw_env = tmp_path / "azure_gateway.env"
+    _write_env(
+        azure_gw_env,
+        [
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL=azure:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT=http://127.0.0.1:8787/gateway/v1",
+            "OPENAI_BASE_URL=https://api.openai.com/v1",
+        ],
+    )
+    text_res, _, payload = _invoke_pair([
+        "--env-file",
+        str(azure_gw_env),
+        "--gateway-url",
+        "http://127.0.0.1:8787/gateway/v1",
+        "--gateway-capture",
+        "on",
+    ])
+    assert text_res.exit_code == 1
+    assert payload["status"] == "potential_feedback_loop"
+    assert payload["core"]["generation_base_url"] == "http://127.0.0.1:8787/gateway/v1"
+    assert payload["core"]["generation_request_endpoint"] == "http://127.0.0.1:8787/gateway/v1/chat/completions"
+    assert payload["core"]["endpoint_source"] == "AZURE_OPENAI_ENDPOINT"
+
+    # Cross-check against real pydantic_ai AzureProvider.
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "http://127.0.0.1:8787/gateway/v1")
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "X-PowerContext-Turn: Internal")
+    real_azure_v1 = AzureProvider()
+    assert real_azure_v1.base_url.rstrip("/") == payload["core"]["generation_base_url"]
+    assert real_azure_v1.client._build_headers(FinalRequestOptions(method="post", url="/chat/completions")).get_list(
+        "x-powercontext-turn"
+    ) == ["Internal"]
+    monkeypatch.delenv("OPENAI_CUSTOM_HEADERS")
+
+    # OPENAI_CUSTOM_HEADERS also applies to AzureProvider and rules out the loop when valid.
+    azure_with_header = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT": "http://127.0.0.1:8787/gateway/v1",
+            "OPENAI_BASE_URL": "https://api.openai.com/v1",
+            "OPENAI_CUSTOM_HEADERS": "X-PowerContext-Turn: Internal",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+    )
+    assert azure_with_header.status is CheckStatus.RULED_OUT
+    assert azure_with_header.reason == "valid_internal_turn_header"
+
+    # 2. Azure OpenAI non-Gateway endpoint wins over a Gateway-pointing OPENAI_BASE_URL.
+    azure_direct = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT": "https://my-resource.openai.azure.com/openai/v1",
+            "OPENAI_BASE_URL": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+        verified_direct_route=True,
+    )
+    assert azure_direct.status is CheckStatus.RULED_OUT
+    assert azure_direct.reason == "verified_direct_route"
+    assert azure_direct.core.generation_base_url == "https://my-resource.openai.azure.com/openai/v1"
+    assert azure_direct.core.endpoint_source == "AZURE_OPENAI_ENDPOINT"
+
+    # 3. Classic Azure resource endpoint resolves `/openai` base + deployment chat path, matching AzureProvider.
+    monkeypatch.setenv("AZURE_OPENAI_ENDPOINT", "https://my-resource.openai.azure.com")
+    monkeypatch.setenv("OPENAI_API_VERSION", "2024-10-21")
+    real_azure_classic = AzureProvider()
+    classic_req = real_azure_classic.client._build_request(
+        FinalRequestOptions(method="post", url="/chat/completions", json_data={"model": "gpt-4.1-mini"})
+    )
+    azure_classic = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT": "https://my-resource.openai.azure.com",
+            "OPENAI_BASE_URL": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+    )
+    assert azure_classic.status is CheckStatus.INSUFFICIENT_INFORMATION
+    assert azure_classic.reason == "unverified_different_endpoint"
+    assert azure_classic.core.generation_base_url == real_azure_classic.base_url.rstrip("/")
+    assert azure_classic.core.generation_request_endpoint == str(classic_req.url).partition("?")[0]
+
+    # 4. azure-responses targets `/responses`, not `/chat/completions`.
+    azure_resp_match = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure-responses:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1/responses",
+        gateway_capture="on",
+    )
+    assert azure_resp_match.status is CheckStatus.POTENTIAL_FEEDBACK_LOOP
+    assert azure_resp_match.core.generation_request_endpoint == "http://127.0.0.1:8787/gateway/v1/responses"
+
+    azure_resp_mismatch = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure-responses:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1/chat/completions",
+        gateway_capture="on",
+    )
+    assert azure_resp_mismatch.status is CheckStatus.INSUFFICIENT_INFORMATION
+    assert azure_resp_mismatch.reason == "unverified_different_endpoint"
+
+    # 5. Azure without AZURE_OPENAI_ENDPOINT never falls back to OPENAI_BASE_URL.
+    monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    azure_missing_ep = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure:gpt-4.1-mini",
+            "OPENAI_BASE_URL": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+    )
+    assert azure_missing_ep.status is CheckStatus.INSUFFICIENT_INFORMATION
+    assert azure_missing_ep.reason == "unknown_generation_endpoint"
+
+    # 6. Ollama and DeepSeek follow their own provider URL rules instead of OPENAI_BASE_URL.
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:8787/gateway/v1")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    real_ollama = OllamaProvider()
+    ollama_result = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "ollama:llama3.2",
+            "OLLAMA_BASE_URL": "http://127.0.0.1:8787/gateway/v1",
+            "OPENAI_BASE_URL": "https://api.openai.com/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+    )
+    assert ollama_result.status is CheckStatus.POTENTIAL_FEEDBACK_LOOP
+    assert ollama_result.core.endpoint_source == "OLLAMA_BASE_URL"
+    assert ollama_result.core.generation_base_url == real_ollama.base_url.rstrip("/")
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8787/gateway/v1")
+    real_deepseek = DeepSeekProvider()
+    deepseek_result = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "deepseek:deepseek-chat",
+            "OPENAI_BASE_URL": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+        verified_direct_route=True,
+    )
+    assert deepseek_result.status is CheckStatus.RULED_OUT
+    assert deepseek_result.core.endpoint_source == "provider_default"
+    assert deepseek_result.core.generation_base_url == real_deepseek.base_url.rstrip("/")
+
+    # 7. Anthropic uses ANTHROPIC_BASE_URL and ignores OPENAI_BASE_URL.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8787/gateway/v1")
+    real_anthropic = AsyncAnthropic()
+    anthropic_result = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "anthropic:claude-sonnet-4-5",
+            "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+            "OPENAI_BASE_URL": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+        verified_direct_route=True,
+    )
+    assert anthropic_result.status is CheckStatus.RULED_OUT
+    assert anthropic_result.core.endpoint_source == "ANTHROPIC_BASE_URL"
+    assert anthropic_result.core.generation_base_url == str(real_anthropic.base_url).rstrip("/")
+
+    # 8. Custom generation_base_url on an unsupported provider matches Core's rejection (exit 2).
+    unsupported_override = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure:gpt-4.1-mini",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL": "http://127.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+    )
+    assert unsupported_override.status is CheckStatus.INVALID_CONFIGURATION
+    assert unsupported_override.reason == "unsupported_custom_endpoint_provider"
+
+    # 9. Invalid AZURE_OPENAI_ENDPOINT with embedded credentials or invalid IPv4 host fails safely without secrets.
+    bad_azure_secret = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT": "https://user:azure-secret-999@my-resource.openai.azure.com/openai/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+    )
+    assert bad_azure_secret.status is CheckStatus.INVALID_CONFIGURATION
+    assert bad_azure_secret.reason == "invalid_generation_base_url"
+    assert "azure-secret-999" not in bad_azure_secret.to_json()
+    assert "azure-secret-999" not in format_text_report(bad_azure_secret)
+
+    bad_ipv4 = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "openai-chat:local-fixture",
+            "OPENAI_BASE_URL": "http://999.0.0.1:8787/gateway/v1",
+        },
+        gateway_url="http://127.0.0.1:8787/gateway/v1",
+        gateway_capture="on",
+    )
+    assert bad_ipv4.status is CheckStatus.INVALID_CONFIGURATION
+    assert bad_ipv4.reason == "invalid_generation_base_url"
