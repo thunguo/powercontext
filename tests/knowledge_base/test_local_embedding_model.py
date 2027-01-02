@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "plugins" / "knowledge-base"))
 from pc_knowledge_base.content import ContentError, Snapshots, chunk_document, parser_for
@@ -39,9 +39,9 @@ from pc_knowledge_base.embedding import (
     Embedding,
     _fit_input,
 )
-from pc_knowledge_base.models import Chunking, KBCreate, Reprocess, Retrieve, RetryImport, identity
+from pc_knowledge_base.models import Chunking, KBCreate, Reprocess, Retrieve, RetryImport, Settings, identity
 from pc_knowledge_base.service import KnowledgeBase, setup
-from pc_knowledge_base.store import Store, chunks, doc_index, resources
+from pc_knowledge_base.store import EmbeddingProfileMismatchError, Store, chunks, doc_index, resources
 
 from powercontext.builtin.plugins.storage import SQLitePluginStorage
 from powercontext.plugins import ApiError
@@ -78,9 +78,18 @@ def _deterministic_vector(text: str, dimension: int) -> list[float]:
 
 
 class _StubEmbedding:
-    def __init__(self, *, dimension: int, profile: str, fail_on_embed: bool = False):
+    def __init__(
+        self,
+        *,
+        dimension: int,
+        profile: str,
+        model_name: str | None = None,
+        fail_on_embed: bool = False,
+    ):
         self.dimension = dimension
         self.profile = profile
+        if model_name is not None:
+            self.model_name = model_name
         self.fail_on_embed = fail_on_embed
         self.embed_calls: list[tuple[list[str], bool]] = []
 
@@ -91,6 +100,16 @@ class _StubEmbedding:
 
     async def embed_passages(self, values, bodies):
         return await self.embed(values, query=False)
+
+
+class _StubSnapshots:
+    def save(self, data: bytes) -> tuple[str, str]:
+        digest = identity(data.decode("utf-8", errors="replace"))
+        return f"snap-{digest[:12]}", digest
+
+    def read(self, snapshot: str, digest: str) -> bytes:
+        message = f"Unexpected snapshot read: {snapshot}"
+        raise AssertionError(message)
 
 
 class _FakeArtifact:
@@ -638,6 +657,17 @@ def test_profile_matching_same_dim_mismatch_and_dim_mismatch_with_restore(tmp_pa
     asyncio.run(scenario())
 
 
+class _FakeMappings:
+    def __init__(self, rows: list[dict[str, Any]]):
+        self._rows = rows
+
+    def first(self) -> dict[str, Any] | None:
+        return self._rows[0] if self._rows else None
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
 class _FakeNativeResult:
     def __init__(self, *, first=None, mappings=None):
         self._first = first
@@ -647,16 +677,23 @@ class _FakeNativeResult:
         return self._first
 
     def mappings(self):
-        return self._mappings
+        return _FakeMappings(self._mappings)
 
 
-def _make_fake_native_storage(executed_sql: list[str], existing_column_type: tuple[str, str]):
+def _make_fake_native_storage(
+    executed_sql: list[str],
+    existing_column_type: tuple[str, str],
+    *,
+    binding_row: dict[str, Any] | None = None,
+):
     class _FakeConn:
         async def execute(self, stmt, params=None):
             sql = str(stmt)
             executed_sql.append(sql)
             if "TABLE_NAME = 'kb_search' AND COLUMN_NAME = 'embedding'" in sql:
                 return _FakeNativeResult(first=existing_column_type)
+            if binding_row is not None and "FROM pc_knowledge_base_resources" in sql and "scope_id" in sql:
+                return _FakeNativeResult(mappings=[binding_row])
             return _FakeNativeResult()
 
         async def scalar(self, stmt, params=None):
@@ -670,6 +707,10 @@ def _make_fake_native_storage(executed_sql: list[str], existing_column_type: tup
     class _FakeEngine:
         @asynccontextmanager
         async def begin(self):
+            yield _FakeConn()
+
+        @asynccontextmanager
+        async def connect(self):
             yield _FakeConn()
 
     return SimpleNamespace(engine=lambda: _FakeEngine(), backend="oceanbase")
@@ -710,5 +751,408 @@ def test_docs_document_local_embedding_models_in_both_locales(locale: str):
         "Qdrant/bge-small-en-v1.5-onnx-Q",
         _EN_REVISION,
         "384",
+        "embedding_model",
     ):
         assert token in guide, f"{token!r} missing from {locale} guide"
+
+    rfc = (_ROOT / "docs" / locale / "rfcs" / "2570-knowledge-base.md").read_text(encoding="utf-8")
+    for token in (
+        "POWERCONTEXT_KB_MODEL",
+        _ZH_MODEL,
+        "Qdrant/bge-small-zh-v1.5",
+        "512",
+        _EN_MODEL,
+        "Qdrant/bge-small-en-v1.5-onnx-Q",
+        "384",
+        "pc_knowledge_base_resources",
+        "kb_search",
+        "embedding_model",
+    ):
+        assert token in rfc, f"{token!r} missing from {locale} RFC"
+
+
+def test_pinned_model_catalog_includes_token_limits():
+    for model_name in (_ZH_MODEL, _EN_MODEL):
+        spec = PINNED_MODELS[model_name]
+        assert spec.max_tokens == 512
+        assert spec.files
+
+
+def test_store_deployment_profile_binding_rejects_same_width_384_conflict_and_preserves_storage(tmp_path):
+    profile_en_a = identity("fastembed-v1", _EN_MODEL, 384, _EN_REVISION, "test-ver", "rules")
+    profile_en_b_same_width = identity("fastembed-v1", "BAAI/other-384-model", 384, "cafebabe", "test-ver", "rules")
+    profile_zh_512 = identity("fastembed-v1", _ZH_MODEL, 512, _ZH_REVISION, "test-ver", "rules")
+
+    db_path = tmp_path / "bound-384.db"
+    host = _InMemoryHost()
+
+    async def snapshot_tables(store: Store):
+        async with store.engine.connect() as c:
+            return (
+                [dict(r) for r in (await c.execute(select(chunks).order_by(chunks.c.row_id))).mappings()],
+                [dict(r) for r in (await c.execute(select(doc_index).order_by(doc_index.c.result_id))).mappings()],
+                [
+                    dict(r)
+                    for r in (
+                        await c.execute(
+                            select(resources).order_by(
+                                resources.c.scope_id, resources.c.resource_kind, resources.c.resource_key
+                            )
+                        )
+                    ).mappings()
+                ],
+            )
+
+    async def scenario():
+        storage1 = SQLitePluginStorage(db_path)
+        try:
+            store1 = Store(storage1, 384, embedding_profile=profile_en_a, embedding_model=_EN_MODEL)
+            await store1.initialize()
+            binding = await store1.deployment_embedding_binding()
+            assert binding == {"embedding_profile": profile_en_a, "dimension": 384, "model": _EN_MODEL}
+
+            emb1 = _StubEmbedding(dimension=384, profile=profile_en_a, model_name=_EN_MODEL)
+            kb1 = KnowledgeBase(host, store1, _StubSnapshots(), emb1)
+            space = (await kb1.default())["space_scope_id"]
+            created = await kb1.kb_create(
+                SimpleNamespace(body=KBCreate(space_scope_id=space, title="EN Docs", idempotency_key="en-1"))
+            )
+            scope = created["scope_id"]
+            doc = await _publish_document(
+                kb1,
+                host,
+                scope,
+                "guides/failover.md",
+                "# Failover\n\nVerify replica quorum before promoting a standby.",
+            )
+            doc_id = doc.ref.artifact_id
+            result_id = doc.content["result_id"]
+            original_state = await snapshot_tables(store1)
+        finally:
+            await storage1.aclose()
+
+        # Startup with a different 384-dim model (same width, different profile) fails closed.
+        storage_same_dim = SQLitePluginStorage(db_path)
+        try:
+            store_same_dim = Store(
+                storage_same_dim,
+                384,
+                embedding_profile=profile_en_b_same_width,
+                embedding_model="BAAI/other-384-model",
+            )
+            with pytest.raises(EmbeddingProfileMismatchError, match="Embedding profile changed"):
+                await store_same_dim.initialize()
+            assert await snapshot_tables(store_same_dim) == original_state
+
+            # Even without startup binding check, runtime reads/writes and cache reuse reject same-width mismatch.
+            store_runtime = Store(storage_same_dim, 384)
+            await store_runtime.initialize()
+            emb_wrong = _StubEmbedding(
+                dimension=384,
+                profile=profile_en_b_same_width,
+                model_name="BAAI/other-384-model",
+                fail_on_embed=True,
+            )
+            kb_wrong = KnowledgeBase(host, store_runtime, _StubSnapshots(), emb_wrong)
+            for mode in ("vector", "hybrid", "fts"):
+                with pytest.raises(ApiError, match="Embedding profile changed") as exc_info:
+                    await kb_wrong.retrieve(
+                        SimpleNamespace(scope_id=scope, body=Retrieve(query="replica quorum", mode=mode, limit=5))
+                    )
+                assert exc_info.value.status == 409
+            with pytest.raises(ApiError, match="Embedding profile changed"):
+                await kb_wrong.kb_create(
+                    SimpleNamespace(body=KBCreate(space_scope_id=space, title="Wrong 384", idempotency_key="wrong-384"))
+                )
+            with pytest.raises(ApiError, match="Embedding profile changed"):
+                await kb_wrong.accept(scope, "imp-wrong-384", b"body", "new.md", "docs", "browser_upload")
+            assert (
+                await store_runtime.cached_vectors(scope, doc_id, result_id, embedding_profile=profile_en_b_same_width)
+                == {}
+            )
+            assert emb_wrong.embed_calls == []
+            assert await snapshot_tables(store_runtime) == original_state
+        finally:
+            await storage_same_dim.aclose()
+
+        # Startup with a different width (512-dim) also fails closed without mutating storage.
+        storage_diff_dim = SQLitePluginStorage(db_path)
+        try:
+            store_diff_dim = Store(storage_diff_dim, 512, embedding_profile=profile_zh_512, embedding_model=_ZH_MODEL)
+            with pytest.raises(EmbeddingProfileMismatchError, match=r"Embedding dimension changed"):
+                await store_diff_dim.initialize()
+            assert await snapshot_tables(store_diff_dim) == original_state
+        finally:
+            await storage_diff_dim.aclose()
+
+        # Restoring the original 384-dim profile succeeds cleanly and retrieves the indexed document.
+        storage_restored = SQLitePluginStorage(db_path)
+        try:
+            store_restored = Store(storage_restored, 384, embedding_profile=profile_en_a, embedding_model=_EN_MODEL)
+            await store_restored.initialize()
+            assert await snapshot_tables(store_restored) == original_state
+            emb_restored = _StubEmbedding(dimension=384, profile=profile_en_a, model_name=_EN_MODEL)
+            kb_restored = KnowledgeBase(host, store_restored, _StubSnapshots(), emb_restored)
+            res = await kb_restored.retrieve(
+                SimpleNamespace(scope_id=scope, body=Retrieve(query="replica quorum", mode="hybrid", limit=5))
+            )
+            assert [hit["document"]["artifact_id"] for hit in res["hits"]] == [doc_id]
+        finally:
+            await storage_restored.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_startup_and_registration_bind_single_profile_safely(tmp_path):
+    profile_a = identity("fastembed-v1", _EN_MODEL, 384, _EN_REVISION, "test-ver", "rules")
+    profile_b = identity("fastembed-v1", "BAAI/other-384-model", 384, "deadbeef", "test-ver", "rules")
+
+    async def scenario():
+        # 1. Concurrent startup with the SAME profile binds once cleanly and supports reader restart under writer lock.
+        same_db = tmp_path / "concurrent-same.db"
+        s1, s2 = SQLitePluginStorage(same_db), SQLitePluginStorage(same_db)
+        try:
+            a = Store(s1, 384, embedding_profile=profile_a, embedding_model=_EN_MODEL)
+            b = Store(s2, 384, embedding_profile=profile_a, embedding_model=_EN_MODEL)
+            await asyncio.gather(a.initialize(), b.initialize())
+            assert await a.deployment_embedding_binding() == {
+                "embedding_profile": profile_a,
+                "dimension": 384,
+                "model": _EN_MODEL,
+            }
+            # Already-bound SQLite database must still initialize while another instance holds BEGIN IMMEDIATE.
+            async with a.engine.begin() as writer:
+                await writer.execute(text("BEGIN IMMEDIATE"))
+                async with b.engine.connect() as reader:
+                    await reader.execute(text("PRAGMA busy_timeout=50"))
+                await b.initialize()
+        finally:
+            await s1.aclose()
+            await s2.aclose()
+
+        # 2. Concurrent startup with TWO DIFFERENT 384-dim profiles binds exactly one winner and rejects the other.
+        race_db = tmp_path / "concurrent-conflict.db"
+        r1, r2 = SQLitePluginStorage(race_db), SQLitePluginStorage(race_db)
+        try:
+            store_a = Store(r1, 384, embedding_profile=profile_a, embedding_model=_EN_MODEL)
+            store_b = Store(r2, 384, embedding_profile=profile_b, embedding_model="BAAI/other-384-model")
+            outcomes = await asyncio.gather(store_a.initialize(), store_b.initialize(), return_exceptions=True)
+            successes = [o for o in outcomes if o is None]
+            errors = [o for o in outcomes if isinstance(o, EmbeddingProfileMismatchError)]
+            assert len(successes) == 1 and len(errors) == 1, outcomes
+            binding = await store_a.deployment_embedding_binding()
+            assert binding is not None
+            assert binding["embedding_profile"] in {profile_a, profile_b}
+            assert binding["dimension"] == 384
+        finally:
+            await r1.aclose()
+            await r2.aclose()
+
+        # 3. Concurrent kb_create registration with conflicting same-width profiles binds one and rejects the other.
+        reg_db = tmp_path / "concurrent-kb-create.db"
+        k1, k2 = SQLitePluginStorage(reg_db), SQLitePluginStorage(reg_db)
+        try:
+            st1, st2 = Store(k1, 384), Store(k2, 384)
+            await asyncio.gather(st1.initialize(), st2.initialize())
+            host = _InMemoryHost()
+            kb_a = KnowledgeBase(
+                host, st1, _StubSnapshots(), _StubEmbedding(dimension=384, profile=profile_a, model_name=_EN_MODEL)
+            )
+            kb_b = KnowledgeBase(
+                host,
+                st2,
+                _StubSnapshots(),
+                _StubEmbedding(dimension=384, profile=profile_b, model_name="BAAI/other-384-model"),
+            )
+            space = (await kb_a.default())["space_scope_id"]
+            results = await asyncio.gather(
+                kb_a.kb_create(
+                    SimpleNamespace(body=KBCreate(space_scope_id=space, title="KB A", idempotency_key="race-a"))
+                ),
+                kb_b.kb_create(
+                    SimpleNamespace(body=KBCreate(space_scope_id=space, title="KB B", idempotency_key="race-b"))
+                ),
+                return_exceptions=True,
+            )
+            created_rows = [r for r in results if isinstance(r, dict)]
+            api_errors = [r for r in results if isinstance(r, ApiError)]
+            assert len(created_rows) == 1 and len(api_errors) == 1, results
+            assert api_errors[0].status == 409
+            binding = await st1.deployment_embedding_binding()
+            assert binding is not None
+            assert binding["embedding_profile"] == created_rows[0]["value"]["embedding_profile"]
+        finally:
+            await k1.aclose()
+            await k2.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_legacy_populated_chinese_index_survives_mismatched_startup_and_recovers_on_restore(tmp_path):
+    zh_profile = identity("fastembed-v1", _ZH_MODEL, 512, _ZH_REVISION, "test-ver", "rules")
+    zh_other_same_width = identity("fastembed-v1", "BAAI/other-512-model", 512, "12345678", "test-ver", "rules")
+    en_profile = identity("fastembed-v1", _EN_MODEL, 384, _EN_REVISION, "test-ver", "rules")
+
+    db_path = tmp_path / "legacy-zh.db"
+    host = _InMemoryHost()
+
+    async def scenario():
+        # Create a populated legacy 512-dim Chinese index WITHOUT a deployment binding row and WITHOUT lexical_version.
+        storage_legacy = SQLitePluginStorage(db_path)
+        try:
+            store_legacy = Store(storage_legacy, 512)
+            await store_legacy.initialize()
+            emb_zh = _StubEmbedding(dimension=512, profile=zh_profile, model_name=_ZH_MODEL)
+            kb_legacy = KnowledgeBase(host, store_legacy, _StubSnapshots(), emb_zh)
+            space = (await kb_legacy.default())["space_scope_id"]
+            created = await kb_legacy.kb_create(
+                SimpleNamespace(body=KBCreate(space_scope_id=space, title="中文运维库", idempotency_key="zh-legacy"))
+            )
+            scope = created["scope_id"]
+            doc = await _publish_document(
+                kb_legacy,
+                host,
+                scope,
+                "ops/backup_zh.md",
+                "# 备份手册\n\n重启前请核对夜间 backup snapshot 校验和。",
+            )
+            doc_id = doc.ref.artifact_id
+            # Remove deployment binding (simulating a pre-binding release) and drop lexical_version (interrupted upgrade).
+            async with store_legacy.engine.begin() as c:
+                await c.execute(
+                    text(
+                        "DELETE FROM pc_knowledge_base_resources "
+                        "WHERE scope_id = '__deployment__' AND resource_kind = 'deployment'"
+                    )
+                )
+                await c.execute(text("DROP INDEX kb_doc_index_lexical"))
+                await c.execute(text("ALTER TABLE pc_knowledge_base_doc_index DROP COLUMN lexical_version"))
+            async with store_legacy.engine.connect() as c:
+                original_chunks = [
+                    dict(r) for r in (await c.execute(select(chunks).order_by(chunks.c.row_id))).mappings()
+                ]
+        finally:
+            await storage_legacy.aclose()
+
+        # Mismatched startups (384-dim English OR 512-dim different model) must fail BEFORE schema upgrade or binding.
+        for dim, bad_profile, bad_model in (
+            (384, en_profile, _EN_MODEL),
+            (512, zh_other_same_width, "BAAI/other-512-model"),
+        ):
+            storage_bad = SQLitePluginStorage(db_path)
+            try:
+                store_bad = Store(storage_bad, dim, embedding_profile=bad_profile, embedding_model=bad_model)
+                with pytest.raises(EmbeddingProfileMismatchError):
+                    await store_bad.initialize()
+                assert await store_bad.deployment_embedding_binding() is None
+                async with store_bad.engine.connect() as c:
+                    cols = [
+                        r[1] for r in (await c.execute(text("PRAGMA table_info(pc_knowledge_base_doc_index)"))).all()
+                    ]
+                    assert "lexical_version" not in cols
+                    current_chunks = [
+                        dict(r) for r in (await c.execute(select(chunks).order_by(chunks.c.row_id))).mappings()
+                    ]
+                    assert current_chunks == original_chunks
+            finally:
+                await storage_bad.aclose()
+
+        # Restoring the default 512-dim Chinese profile completes upgrade, binds profile, and serves legacy index.
+        storage_restore = SQLitePluginStorage(db_path)
+        try:
+            store_restore = Store(storage_restore, 512, embedding_profile=zh_profile, embedding_model=_ZH_MODEL)
+            await store_restore.initialize()
+            assert await store_restore.deployment_embedding_binding() == {
+                "embedding_profile": zh_profile,
+                "dimension": 512,
+                "model": _ZH_MODEL,
+            }
+            emb_restore = _StubEmbedding(dimension=512, profile=zh_profile, model_name=_ZH_MODEL)
+            kb_restore = KnowledgeBase(host, store_restore, _StubSnapshots(), emb_restore)
+            for mode in ("vector", "hybrid", "fts"):
+                res = await kb_restore.retrieve(
+                    SimpleNamespace(scope_id=scope, body=Retrieve(query="backup snapshot", mode=mode, limit=5))
+                )
+                assert [hit["document"]["artifact_id"] for hit in res["hits"]] == [doc_id], mode
+        finally:
+            await storage_restore.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_native_store_initialize_rejects_same_width_profile_conflict_without_mutating_indexes():
+    executed_sql: list[str] = []
+    profile_a = identity("fastembed-v1", _EN_MODEL, 384, _EN_REVISION, "test-ver", "rules")
+    profile_b = identity("fastembed-v1", "BAAI/other-384-model", 384, "cafebabe", "test-ver", "rules")
+    binding_row = {
+        "scope_id": "__deployment__",
+        "resource_kind": "deployment",
+        "resource_key": "embedding",
+        "value": {"embedding_profile": profile_a, "dimension": 384, "model": _EN_MODEL},
+    }
+    storage = _make_fake_native_storage(executed_sql, ("vector(384)", "vector(384)"), binding_row=binding_row)
+
+    async def scenario():
+        store_bad = Store(storage, 384, embedding_profile=profile_b, embedding_model="BAAI/other-384-model")
+        with pytest.raises(EmbeddingProfileMismatchError, match="Embedding profile changed"):
+            await store_bad.initialize()
+        assert not any("ALTER TABLE kb_search" in sql for sql in executed_sql)
+        assert not any("DROP INDEX" in sql for sql in executed_sql)
+        assert not any("CREATE FULLTEXT INDEX" in sql for sql in executed_sql)
+        assert not any("ALTER TABLE pc_knowledge_base_doc_index" in sql for sql in executed_sql)
+
+    asyncio.run(scenario())
+
+
+def test_settings_endpoints_and_ui_reflect_configured_english_model(tmp_path):
+    en_profile = identity("fastembed-v1", _EN_MODEL, 384, _EN_REVISION, "test-ver", "rules")
+    db_path = tmp_path / "settings-en.db"
+    host = _InMemoryHost()
+
+    async def scenario():
+        storage = SQLitePluginStorage(db_path)
+        try:
+            store = Store(storage, 384, embedding_profile=en_profile, embedding_model=_EN_MODEL)
+            await store.initialize()
+            emb = _StubEmbedding(dimension=384, profile=en_profile, model_name=_EN_MODEL)
+            kb = KnowledgeBase(host, store, _StubSnapshots(), emb)
+            space = (await kb.default())["space_scope_id"]
+            created = await kb.kb_create(
+                SimpleNamespace(body=KBCreate(space_scope_id=space, title="EN Settings", idempotency_key="set-1"))
+            )
+            scope = created["scope_id"]
+            assert created["value"]["embedding_model"] == _EN_MODEL
+
+            listed = await kb.kb_list(SimpleNamespace(query={"space_scope_id": [space]}))
+            assert len(listed["items"]) == 1
+            assert listed["items"][0]["value"]["embedding_model"] == _EN_MODEL
+
+            fetched = await kb.settings_get(SimpleNamespace(scope_id=scope))
+            assert fetched["value"]["embedding_model"] == _EN_MODEL
+
+            updated = await kb.settings_update(
+                SimpleNamespace(
+                    scope_id=scope,
+                    body=Settings(version=fetched["version"], chunking=Chunking(max_chars=480, overlap=60)),
+                )
+            )
+            assert updated["value"]["chunking"]["max_chars"] == 480
+            assert updated["value"]["embedding_model"] == _EN_MODEL
+
+            # Persisted scope settings row remains backwards-compatible (does not require embedding_model in DB JSON).
+            raw = await store.resource(scope, "scope", "settings")
+            assert raw is not None and raw["value"]["embedding_profile"] == en_profile
+        finally:
+            await storage.aclose()
+
+    asyncio.run(scenario())
+
+    settings_tsx = (_ROOT / "plugins" / "knowledge-base" / "frontend" / "src" / "pages" / "Settings.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "BAAI/bge-small-zh-v1.5" not in settings_tsx
+    assert "embedding_model" in settings_tsx
+
+    compiled_ui = (_ROOT / "plugins" / "knowledge-base" / "ui" / "app.js").read_text(encoding="utf-8")
+    assert "BAAI/bge-small-zh-v1.5" not in compiled_ui
+    assert "embedding_model" in compiled_ui

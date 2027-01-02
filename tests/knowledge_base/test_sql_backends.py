@@ -27,7 +27,16 @@ from sqlalchemy import select, text
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "plugins" / "knowledge-base"))
 from pc_knowledge_base.content import identifier_token
 from pc_knowledge_base.models import identity
-from pc_knowledge_base.store import Store, chunks, defaults, metadata, resources, spaces, tokens
+from pc_knowledge_base.store import (
+    EmbeddingProfileMismatchError,
+    Store,
+    chunks,
+    defaults,
+    metadata,
+    resources,
+    spaces,
+    tokens,
+)
 
 from powercontext.builtin.persistence.oceanbase.profile import OceanBaseConfig
 from powercontext.builtin.persistence.seekdb.profile import SeekDBConfig, SeekDBProfile
@@ -56,12 +65,17 @@ def test_native_indexes_and_plugin_storage_isolation(tmp_path, index_state):
                 stack,
                 connection_options=connection_options,
             )
-            store = Store(storage, 2)
+            store = Store(storage, 2, embedding_profile="test", embedding_model="test/model-2d")
             if index_state == "legacy":
                 # The original release has neither the document nor link projection.
                 async with store.engine.begin() as connection:
                     await connection.run_sync(metadata.create_all, tables=[spaces, defaults, resources, chunks])
             await asyncio.gather(store.initialize(), store.initialize())
+            assert await store.deployment_embedding_binding() == {
+                "embedding_profile": "test",
+                "dimension": 2,
+                "model": "test/model-2d",
+            }
             block = {
                 "chunk_id": "a",
                 "text": "database backups restart 发布 备份 回滚 窗口 中",
@@ -138,5 +152,20 @@ def test_native_indexes_and_plugin_storage_isolation(tmp_path, index_state):
                 )
                 assert [row["document_id"] for row in found[empty_ident]] == ["empty"]
                 assert not found.get(ident)
+
+            # Same-width different-model and dimension mismatches must fail closed without altering kb_search or chunks.
+            same_width_mismatch = Store(storage, 2, embedding_profile="test-other-2d", embedding_model="test/other-2d")
+            with pytest.raises(EmbeddingProfileMismatchError, match="Embedding profile changed"):
+                await same_width_mismatch.initialize()
+            dim_mismatch = Store(storage, 3, embedding_profile="test-3d", embedding_model="test/model-3d")
+            with pytest.raises(EmbeddingProfileMismatchError, match=r"VECTOR\(3\)"):
+                await dim_mismatch.initialize()
+            async with store.engine.connect() as connection:
+                assert (await connection.execute(select(chunks))).mappings().all() == original
+            restored = Store(storage, 2, embedding_profile="test", embedding_model="test/model-2d")
+            await restored.initialize()
+            assert [hit["result_id"] for hit in await restored.candidates(["scope"], "", [1.0, 0.0], "vector", 10)] == [
+                "r1"
+            ]
 
     asyncio.run(scenario())

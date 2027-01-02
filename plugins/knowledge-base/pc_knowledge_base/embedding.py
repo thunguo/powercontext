@@ -42,6 +42,7 @@ class PinnedModel:
     revision: str
     dimension: int
     files: tuple[str, ...]
+    max_tokens: int = 512
     query_prefix: str = ""
     passage_prefix: str = ""
     profile_rules: str = "passage_embed/query_embed;reject-overlong"
@@ -103,6 +104,7 @@ class Embedding:
         self.revision = spec.revision
         self.model_name = model
         self.dimension = spec.dimension
+        self.max_tokens = spec.max_tokens
         self.cache = cache
         self.profile = identity(
             "fastembed-v1",
@@ -142,8 +144,13 @@ class Embedding:
                 raise RuntimeError("Expected a loaded ONNX tokenizer")  # noqa: TRY003
             tokenizer = tokenizers.Tokenizer.from_str(model.tokenizer.to_str())
             tokenizer.no_truncation()
-            maximum = model.tokenizer.truncation
-            maximum = 512 if maximum is None else maximum["max_length"]
+            truncation = model.tokenizer.truncation
+            raw_max = truncation.get("max_length") if isinstance(truncation, dict) else None
+            maximum = (
+                self._spec.max_tokens
+                if not isinstance(raw_max, int) or raw_max <= 0
+                else min(self._spec.max_tokens, raw_max)
+            )
             input_prefix = self._spec.query_prefix if query else self._spec.passage_prefix
             values = [
                 _fit_input(

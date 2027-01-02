@@ -61,6 +61,14 @@ from pc_knowledge_base.models import canonical, identity
 
 _LEXICAL_VERSION = 1
 _LEXICAL_UPGRADE_BATCH = 128
+_DEPLOYMENT_SCOPE_ID = "__deployment__"
+_DEPLOYMENT_RESOURCE_KIND = "deployment"
+_DEPLOYMENT_EMBEDDING_KEY = "embedding"
+
+
+class EmbeddingProfileMismatchError(RuntimeError):
+    """Raised when the configured embedding model, profile, or dimension disagrees with plugin storage."""
+
 
 metadata = MetaData()
 body_type = Text().with_variant(LONGTEXT(), "mysql").with_variant(LONGTEXT(), "oceanbase")
@@ -261,10 +269,19 @@ def tokens(value, *, index_text=None, heading_path=None):
 
 
 class Store:
-    def __init__(self, storage, dimension):
+    def __init__(
+        self,
+        storage,
+        dimension,
+        *,
+        embedding_profile: str | None = None,
+        embedding_model: str | None = None,
+    ):
         self.engine = storage.engine()
         self.backend = storage.backend
         self.dimension = dimension
+        self.embedding_profile = embedding_profile
+        self.embedding_model = embedding_model
         if self.backend == "sqlite":
             import sqlite_vec
 
@@ -331,62 +348,146 @@ class Store:
                 "Restore the configured embedding model or use fresh plugin storage. "
                 "Online model switching is not supported"
             )
-            raise RuntimeError(message)
+            raise EmbeddingProfileMismatchError(message)
+
+    def _validate_deployment_binding(self, value: Any, expected_profile: str) -> None:
+        if not isinstance(value, dict):
+            message = "Invalid deployment embedding binding; restore the configured model or use fresh plugin storage"
+            raise EmbeddingProfileMismatchError(message)
+        stored_dim = value.get("dimension")
+        if stored_dim is not None and stored_dim != self.dimension:
+            message = (
+                f"Embedding dimension changed (stored {stored_dim}, configured {self.dimension}); "
+                "restore the configured model or use fresh plugin storage. Online model switching is not supported"
+            )
+            raise EmbeddingProfileMismatchError(message)
+        if value.get("embedding_profile") != expected_profile:
+            message = (
+                "Embedding profile changed; restore the configured model or use fresh plugin storage. "
+                "Online model switching is not supported"
+            )
+            raise EmbeddingProfileMismatchError(message)
+
+    @staticmethod
+    async def _deployment_binding_row_in_tx(c) -> dict[str, Any] | None:
+        row = (
+            (
+                await c.execute(
+                    select(resources).filter_by(
+                        scope_id=_DEPLOYMENT_SCOPE_ID,
+                        resource_kind=_DEPLOYMENT_RESOURCE_KIND,
+                        resource_key=_DEPLOYMENT_EMBEDDING_KEY,
+                    )
+                )
+            )
+            .mappings()
+            .first()
+        )
+        return None if row is None else dict(row)
+
+    async def _conflicting_embedding_profile_in_tx(self, c, expected_profile: str) -> str | None:
+        binding = await self._deployment_binding_row_in_tx(c)
+        if binding is not None:
+            stored = (binding.get("value") or {}).get("embedding_profile")
+            if stored != expected_profile:
+                return "" if stored is None else str(stored)
+        scope_rows = (
+            await c.execute(select(resources).filter_by(resource_kind="scope", resource_key="settings"))
+        ).mappings()
+        for row in scope_rows:
+            stored = (row.get("value") or {}).get("embedding_profile")
+            if stored is not None and stored != expected_profile:
+                return str(stored)
+        stored = await c.scalar(
+            select(doc_index.c.embedding_profile).where(doc_index.c.embedding_profile != expected_profile).limit(1)
+        )
+        return None if stored is None else str(stored)
+
+    async def _has_vector_dimension_mismatch_in_tx(self, c) -> bool:
+        expected_bytes = self.dimension * 4
+        statement = select(chunks.c.row_id).where(func.length(chunks.c.embedding) != expected_bytes).limit(1)
+        return await c.scalar(statement) is not None
+
+    async def _verify_embedding_compatibility_in_tx(self, c, expected_profile: str) -> None:
+        binding = await self._deployment_binding_row_in_tx(c)
+        if binding is not None:
+            self._validate_deployment_binding(binding.get("value"), expected_profile)
+        conflict = await self._conflicting_embedding_profile_in_tx(c, expected_profile)
+        if conflict is not None:
+            message = (
+                "Embedding profile changed; restore the configured model or use fresh plugin storage. "
+                "Online model switching is not supported"
+            )
+            raise EmbeddingProfileMismatchError(message)
+        if await self._has_vector_dimension_mismatch_in_tx(c):
+            message = (
+                "Embedding dimension changed; restore the configured model or use fresh plugin storage. "
+                "Online model switching is not supported"
+            )
+            raise EmbeddingProfileMismatchError(message)
+
+    async def _ensure_native_schema(self, c):
+        # Caller IDs include the principal kind: "service:" plus up to 255 characters.
+        # Conditional DDL does not widen existing tables. Each additive DDL can be repeated
+        # after interruption or concurrent Server/Worker startup without rewriting identities.
+        for table, column, definition in (
+            (spaces.name, "personal_owner_id", "VARCHAR(263) COLLATE utf8mb4_bin NULL"),
+            (spaces.name, "created_by", "VARCHAR(263) NOT NULL"),
+            (defaults.name, "principal_id", "VARCHAR(263) COLLATE utf8mb4_bin NOT NULL"),
+        ):
+            length = await c.scalar(
+                text(
+                    "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table AND COLUMN_NAME = :column"
+                ),
+                {"table": table, "column": column},
+            )
+            if length is not None and length < 263:
+                await c.execute(text(f"ALTER TABLE {table} MODIFY COLUMN {column} {definition}"))
+        # Prefix index stays within utf8mb4 3072-byte limit: (128 + 512 + 64) * 4 = 2816 bytes.
+        await c.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS kb_doc_index_path "
+                "ON pc_knowledge_base_doc_index(scope_id, relative_path(512), collection_id)"
+            )
+        )
+        # Derived native projections; they never replace the authoritative chunk rows.
+        await c.execute(
+            text(f"""CREATE TABLE IF NOT EXISTS kb_search (
+            row_id VARCHAR(64) PRIMARY KEY, scope_id VARCHAR(128) NOT NULL,
+            tokens LONGTEXT NOT NULL, embedding VECTOR({self.dimension}),
+            FULLTEXT INDEX kb_tokens_v2(tokens) WITH PARSER SPACE PARSER_PROPERTIES=(min_token_size=1),
+            KEY kb_scope(scope_id))""")
+        )
+        await self._verify_native_vector_column(c)
+        if self.embedding_profile is not None:
+            await self._verify_embedding_compatibility_in_tx(c, self.embedding_profile)
+        await c.execute(
+            text(
+                "CREATE FULLTEXT INDEX IF NOT EXISTS kb_tokens_v2 ON kb_search(tokens) "
+                "WITH PARSER SPACE PARSER_PROPERTIES=(min_token_size=1)"
+            )
+        )
+        indexes = (await c.execute(text("SHOW INDEX FROM kb_search"))).mappings()
+        if any(row["Key_name"] == "kb_tokens" for row in indexes):
+            try:
+                await c.execute(text("DROP INDEX kb_tokens ON kb_search"))
+            except DBAPIError as error:
+                if not error.orig or error.orig.args[0] != 1091:
+                    raise
 
     async def initialize(self):
         async with self.engine.begin() as c:
             await self._ensure_tables(c)
             if self.backend == "sqlite":
                 await self._ensure_sqlite_schema(c)
+                if self.embedding_profile is not None:
+                    await self._verify_embedding_compatibility_in_tx(c, self.embedding_profile)
             else:
-                # Caller IDs include the principal kind: "service:" plus up to 255 characters.
-                # Conditional DDL does not widen existing tables. Each additive DDL can be repeated
-                # after interruption or concurrent Server/Worker startup without rewriting identities.
-                for table, column, definition in (
-                    (spaces.name, "personal_owner_id", "VARCHAR(263) COLLATE utf8mb4_bin NULL"),
-                    (spaces.name, "created_by", "VARCHAR(263) NOT NULL"),
-                    (defaults.name, "principal_id", "VARCHAR(263) COLLATE utf8mb4_bin NOT NULL"),
-                ):
-                    length = await c.scalar(
-                        text(
-                            "SELECT CHARACTER_MAXIMUM_LENGTH FROM information_schema.COLUMNS "
-                            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table AND COLUMN_NAME = :column"
-                        ),
-                        {"table": table, "column": column},
-                    )
-                    if length is not None and length < 263:
-                        await c.execute(text(f"ALTER TABLE {table} MODIFY COLUMN {column} {definition}"))
-                # Prefix index stays within utf8mb4 3072-byte limit: (128 + 512 + 64) * 4 = 2816 bytes.
-                await c.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS kb_doc_index_path "
-                        "ON pc_knowledge_base_doc_index(scope_id, relative_path(512), collection_id)"
-                    )
-                )
-                # Derived native projections; they never replace the authoritative chunk rows.
-                await c.execute(
-                    text(f"""CREATE TABLE IF NOT EXISTS kb_search (
-                    row_id VARCHAR(64) PRIMARY KEY, scope_id VARCHAR(128) NOT NULL,
-                    tokens LONGTEXT NOT NULL, embedding VECTOR({self.dimension}),
-                    FULLTEXT INDEX kb_tokens_v2(tokens) WITH PARSER SPACE PARSER_PROPERTIES=(min_token_size=1),
-                    KEY kb_scope(scope_id))""")
-                )
-                await self._verify_native_vector_column(c)
-                await c.execute(
-                    text(
-                        "CREATE FULLTEXT INDEX IF NOT EXISTS kb_tokens_v2 ON kb_search(tokens) "
-                        "WITH PARSER SPACE PARSER_PROPERTIES=(min_token_size=1)"
-                    )
-                )
-                indexes = (await c.execute(text("SHOW INDEX FROM kb_search"))).mappings()
-                if any(row["Key_name"] == "kb_tokens" for row in indexes):
-                    try:
-                        await c.execute(text("DROP INDEX kb_tokens ON kb_search"))
-                    except DBAPIError as error:
-                        if not error.orig or error.orig.args[0] != 1091:
-                            raise
-
+                await self._ensure_native_schema(c)
             await self._ensure_lexical_version_column(c)
+        if self.embedding_profile is not None:
+            await self.bind_embedding_profile(self.embedding_profile, model=self.embedding_model)
         if self.backend == "sqlite":
             # A current database can start under an existing writer. Recheck
             # pending rows inside the repair transaction if any work is visible.
@@ -566,24 +667,53 @@ class Store:
                 return
         raise RuntimeError("processing observation changed too often")  # noqa: TRY003
 
+    async def deployment_embedding_binding(self) -> dict[str, Any] | None:
+        row = await self.resource(_DEPLOYMENT_SCOPE_ID, _DEPLOYMENT_RESOURCE_KIND, _DEPLOYMENT_EMBEDDING_KEY)
+        return None if row is None else dict(row["value"])
+
+    async def bind_embedding_profile(self, profile: str, *, model: str | None = None) -> dict[str, Any]:
+        """Atomically bind deployment storage to one embedding profile and verify historical records."""
+        existing = await self.resource(_DEPLOYMENT_SCOPE_ID, _DEPLOYMENT_RESOURCE_KIND, _DEPLOYMENT_EMBEDDING_KEY)
+        if existing is not None:
+            self._validate_deployment_binding(existing.get("value"), profile)
+            return existing
+        value: dict[str, Any] = {"embedding_profile": profile, "dimension": self.dimension}
+        if model is not None:
+            value["model"] = model
+        try:
+            async with self.engine.begin() as c:
+                if self.backend == "sqlite":
+                    await c.execute(text("BEGIN IMMEDIATE"))
+                current = await self._deployment_binding_row_in_tx(c)
+                if current is not None:
+                    self._validate_deployment_binding(current.get("value"), profile)
+                    return current
+                await self._verify_embedding_compatibility_in_tx(c, profile)
+                record = {
+                    "scope_id": _DEPLOYMENT_SCOPE_ID,
+                    "resource_kind": _DEPLOYMENT_RESOURCE_KIND,
+                    "resource_key": _DEPLOYMENT_EMBEDDING_KEY,
+                    "space_scope_id": None,
+                    "version": 1,
+                    "value": value,
+                    "created_at_ms": time.time_ns() // 1_000_000,
+                }
+                await c.execute(insert(resources).values(**record))
+                return record
+        except IntegrityError:
+            existing = await self.resource(_DEPLOYMENT_SCOPE_ID, _DEPLOYMENT_RESOURCE_KIND, _DEPLOYMENT_EMBEDDING_KEY)
+            if existing is None:
+                raise
+            self._validate_deployment_binding(existing.get("value"), profile)
+            return existing
+
     async def conflicting_embedding_profile(self, expected_profile: str) -> str | None:
-        scope_rows = await self.rows(resources, resource_kind="scope", resource_key="settings")
-        for row in scope_rows:
-            stored = (row.get("value") or {}).get("embedding_profile")
-            if stored is not None and stored != expected_profile:
-                return str(stored)
-        statement = (
-            select(doc_index.c.embedding_profile).where(doc_index.c.embedding_profile != expected_profile).limit(1)
-        )
         async with self.engine.connect() as c:
-            stored = await c.scalar(statement)
-            return None if stored is None else str(stored)
+            return await self._conflicting_embedding_profile_in_tx(c, expected_profile)
 
     async def has_vector_dimension_mismatch(self) -> bool:
-        expected_bytes = self.dimension * 4
-        statement = select(chunks.c.row_id).where(func.length(chunks.c.embedding) != expected_bytes).limit(1)
         async with self.engine.connect() as c:
-            return await c.scalar(statement) is not None
+            return await self._has_vector_dimension_mismatch_in_tx(c)
 
     async def cached_vectors(self, scope, document, result_id, *, embedding_profile):
         """Return {index_text_hash: list[float]} from a prior result_id for incremental vector reuse."""

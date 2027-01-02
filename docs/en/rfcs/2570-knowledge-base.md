@@ -221,11 +221,19 @@ manual-edit markers, and applied_request_id. Neither bodies nor unbounded chunk-
 derive from canonical complete results, never from a predicted uncommitted revision number.
 
 The plugin independently configures and creates model clients. Deployment supplies credentials; Sources/Artifacts do not store
-them. Do not automatically follow ctx.models or Server model changes. Initially one fixed embedding profile serves the plugin,
-including model identity/version, dimensions, complete input rules, and normalization version. Equal dimensions do not establish
-model compatibility. If existing indexes disagree with deployment configuration, reject vector queries and new publication and
-require controlled migration; do not silently replace configuration or mix spaces. Online model switching is not included.
-Same-profile index repair reads committed chunks. Parsing/chunking configuration may vary by Scope and is pinned in each request.
+them. Do not automatically follow ctx.models or Server model changes. Deployment selects one pinned local FastEmbed model from
+a centralized catalog via `POWERCONTEXT_KB_MODEL` (default `BAAI/bge-small-zh-v1.5`, 512 dimensions, pinned to
+`Qdrant/bge-small-zh-v1.5`; optional `BAAI/bge-small-en-v1.5`, 384 dimensions, pinned to `Qdrant/bge-small-en-v1.5-onnx-Q`),
+each with an explicit repository revision, file allowlist, dimension, and tokenizer token limit. Reject unknown or unpinned
+model values at startup. One deployment-wide embedding profile serves the plugin, including model identity/version, dimensions,
+complete input rules, and normalization version. Equal dimensions do not establish model compatibility. Plugin storage owns the
+deployment-wide embedding profile binding in `pc_knowledge_base_resources` (and enforces the matching `kb_search` vector column
+width on SeekDB/OceanBase): concurrent startup or registration binds at most one profile on fresh storage; starting against
+bound, legacy, or populated storage with a different profile or dimension (including same-dimension different-model conflicts)
+fails closed without mutating existing vector columns, chunks, or metadata; and restoring the original `POWERCONTEXT_KB_MODEL`
+leaves the original index usable. Online model switching and automatic migration are not included. Same-profile index repair
+reads committed chunks. Knowledge-base settings responses report the active configured `embedding_model` when aligned with the
+deployment profile. Parsing/chunking configuration may vary by Scope and is pinned in each request.
 
 The framework SQL namespace is plugin-name based, not core-database based. Independent deployments sharing a SQL tenant must
 isolate their plugin databases/accounts; changing only the core database does not isolate this plugin's tables.
@@ -454,6 +462,7 @@ Validate on SQLite, SeekDB, and OceanBase:
 - Edit/forget racing generate without overwriting edits or restoring deprecated documents; retained originals/history.
 - Core rollback after index preparation while old retrieval remains usable, candidate filtering, exact reads, generic search, and Prepared Context.
 - Explicit model-fingerprint mismatch failures; Server model changes do not alter the plugin vector space.
+- Pinned local model selection (`POWERCONTEXT_KB_MODEL`), store-owned deployment-wide profile binding under concurrent startup/registration, same-width different-model and dimension mismatch rejection without altering native `kb_search` columns or stored chunks, and survival/recovery of legacy populated indexes when restoring the original model.
 
 Use Markdown from a pinned oceanbase/oceanbase commit and real text images. Mocks cannot establish real OCR or backend support.
 #2441 covers spaces/defaults/ingestion/configuration; #2442 framework consumption/parsing/publication; #2443 cross-base retrieval,

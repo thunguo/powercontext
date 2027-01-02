@@ -431,7 +431,7 @@ Set `POWERCONTEXT_TEST_KB_SQL` to an isolated OceanBase/SeekDB configuration for
 ## Scope navigation and processing retries
 
 `GET P/scopes/{s}/settings` requires Scope read permission and returns the knowledge base's owning space,
-configuration and configuration version. Processing status responses and the document list's `requests` include
+configuration, configuration version and active `embedding_model` when aligned with the deployment profile (shown in the Dashboard **Settings** tab). Processing status responses and the document list's `requests` include
 `relative_path`, so a file remains identifiable even when it has no published document revision.
 
 The Dashboard's processing retry dialog uses the original snapshot saved for that request and a new idempotency key.

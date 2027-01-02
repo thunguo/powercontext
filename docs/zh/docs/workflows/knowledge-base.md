@@ -240,7 +240,7 @@ OCR 的 `parser_profile` 包含 Pillow 版本。变更版本前，暂停提交�
 
 ### 知识库分块设置与向量模型
 
-- **查看与更新设置**：`GET P/scopes/{s}/settings`（要求 Scope `read`）返回归属、配置和版本号；`PATCH P/scopes/{s}/settings` 提交 `{version, chunking: {max_chars, overlap, table_row_mode, max_chunks_per_doc}}`（局部更新会保留未传入的分块字段，`table_row_mode` 支持 `packed` 或 `per_row`，`max_chunks_per_doc` 范围 100–20,000），已有文档在重解析后生效。
+- **查看与更新设置**：`GET P/scopes/{s}/settings`（要求 Scope `read`）返回归属、配置、版本号以及与部署 profile 一致时当前生效的 `embedding_model`（Dashboard **设置**页同步展示）；`PATCH P/scopes/{s}/settings` 提交 `{version, chunking: {max_chars, overlap, table_row_mode, max_chunks_per_doc}}`（局部更新会保留未传入的分块字段，`table_row_mode` 支持 `packed` 或 `per_row`，`max_chunks_per_doc` 范围 100–20,000），已有文档在重解析后生效。
 - **分块过小报错**：若引用链接无法容纳在 `max_chars` 内，解析会失败且已发布文档不受影响；调大 `max_chars` 后重试失败请求即可。
 - **固定向量模型与格式扩展**：部署独立持有单个固定版本的本地 FastEmbed 向量配置，不继承核心 Server 模型，也不使用远端向量服务。通过环境变量 `POWERCONTEXT_KB_MODEL` 选择模型（Server 与所有 Worker 须设为相同值；未设置时默认使用 `BAAI/bge-small-zh-v1.5`）：
 

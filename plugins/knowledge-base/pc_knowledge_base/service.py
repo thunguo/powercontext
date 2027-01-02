@@ -54,7 +54,7 @@ from pc_knowledge_base.embedding import DEFAULT_MODEL, Embedding
 from pc_knowledge_base.models import ChunkEdit, Chunking, Retrieve, canonical, identity
 from pc_knowledge_base.parser_contract import can_reuse_parse, context_locator, parse_locator
 from pc_knowledge_base.sources import FileEvidence, ProcessEvidence
-from pc_knowledge_base.store import Store, defaults, resources, spaces
+from pc_knowledge_base.store import EmbeddingProfileMismatchError, Store, defaults, resources, spaces
 from powercontext.plugins import (
     AccessDenied,
     ApiError,
@@ -270,7 +270,27 @@ class KnowledgeBase:
             fail("Space changed; refresh before retrying")
         return await self.visible_space(key)
 
+    def _with_embedding_metadata(self, row: dict[str, Any]) -> dict[str, Any]:
+        value = row.get("value")
+        model_name = getattr(self.embedding, "model_name", None)
+        if (
+            isinstance(value, dict)
+            and isinstance(model_name, str)
+            and value.get("embedding_profile") == self.embedding.profile
+        ):
+            return {**row, "value": {**value, "embedding_model": model_name}}
+        return row
+
     async def _ensure_deployment_embedding_profile(self):
+        if hasattr(self.store, "bind_embedding_profile"):
+            try:
+                await self.store.bind_embedding_profile(
+                    self.embedding.profile,
+                    model=getattr(self.embedding, "model_name", None),
+                )
+            except EmbeddingProfileMismatchError as error:
+                fail(str(error))
+            return
         if hasattr(self.store, "conflicting_embedding_profile"):
             conflict = await self.store.conflicting_embedding_profile(self.embedding.profile)
             if conflict is not None:
@@ -297,7 +317,7 @@ class KnowledgeBase:
             fail("Embedding profile changed; restore the configured model. Online model switching is not supported")
         if row["space_scope_id"] != body.space_scope_id or row["value"]["creation_digest"] != value["creation_digest"]:
             fail("Creation key was already used with different parameters")
-        return row
+        return self._with_embedding_metadata(row)
 
     async def kb_list(self, request):
         space = query(request, "space_scope_id") or (await self.default())["space_scope_id"]
@@ -305,7 +325,11 @@ class KnowledgeBase:
         rows = await self.store.rows(resources, resource_kind="scope", space_scope_id=space)
         return {
             "space_scope_id": space,
-            "items": [row for row in rows if await self.ctx.allowed("scope.read", row["scope_id"])],
+            "items": [
+                self._with_embedding_metadata(row)
+                for row in rows
+                if await self.ctx.allowed("scope.read", row["scope_id"])
+            ],
         }
 
     async def settings(self, scope):
@@ -317,7 +341,7 @@ class KnowledgeBase:
         return row
 
     async def settings_get(self, request):
-        return await self.settings(request.scope_id)
+        return self._with_embedding_metadata(await self.settings(request.scope_id))
 
     async def settings_update(self, request):
         await self.ctx.require("server.admin")
@@ -334,7 +358,7 @@ class KnowledgeBase:
             resources, keys, request.body.version, {"value": {**row["value"], "chunking": config}}
         ):
             fail("Settings changed; refresh before retrying")
-        return await self.settings(request.scope_id)
+        return self._with_embedding_metadata(await self.settings(request.scope_id))
 
     async def accept(
         self,
@@ -1880,7 +1904,12 @@ async def setup(ctx):
     if not root:
         raise RuntimeError("Set POWERCONTEXT_KB_DATA_DIR to a shared local directory for Server and Workers")  # noqa: TRY003
     embedding = Embedding(os.environ.get("POWERCONTEXT_KB_MODEL", DEFAULT_MODEL), str(Path(root) / "models"))
-    store = Store(ctx.storage, embedding.dimension)
+    store = Store(
+        ctx.storage,
+        embedding.dimension,
+        embedding_profile=embedding.profile,
+        embedding_model=getattr(embedding, "model_name", None),
+    )
     await store.initialize()
     roots = os.environ.get("POWERCONTEXT_KB_IMPORT_ROOTS", "").split(os.pathsep)
     snapshots = await asyncio.to_thread(Snapshots, Path(root) / "snapshots", [p for p in roots if p])

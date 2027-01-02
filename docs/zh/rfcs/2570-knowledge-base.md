@@ -184,9 +184,15 @@ Document content 只保存标题、原文 SourceRef、文件身份、result_id�
 正文及无界 chunk ID 列表不进入 manifest。结果 ID 来自规范化完整结果，不能用尚未提交的 revision 号作为存储键。
 
 模型由插件独立配置和创建客户端，密钥来自部署配置，不存入 Source／Artifact。不自动跟随 ctx.models 或 Server 模型变化。
-同一插件首期使用一个固定 embedding profile，包含模型身份／版本、维度、完整输入规则与规范化版本；维度相同不等于模型相同。
-已有索引与部署 profile 不一致时拒绝向量查询及新发布，明确要求受控迁移，不自动覆盖配置或混用向量。
-首期不提供在线换模型操作；同 profile 的索引修复从已提交 chunks 重建。解析／切块配置可按 Scope 保存并固定到请求。
+部署通过环境变量 `POWERCONTEXT_KB_MODEL` 从集中维护的固定版本目录中选择单个本地 FastEmbed 模型（默认 `BAAI/bge-small-zh-v1.5`，
+512 维，固定至 `Qdrant/bge-small-zh-v1.5`；可选 `BAAI/bge-small-en-v1.5`，384 维，固定至 `Qdrant/bge-small-en-v1.5-onnx-Q`），
+每个模型均显式固定仓库修订版本、文件白名单、维度与 tokenizer token 上限；启动时拒绝未知或未固定版本的模型值。
+同一插件使用一个部署级固定 embedding profile，包含模型身份／版本、维度、完整输入规则与规范化版本；维度相同不等于模型相同。
+插件存储拥有部署级 embedding profile 绑定（记录在 `pc_knowledge_base_resources` 中，并在 SeekDB／OceanBase 上校验 `kb_search`
+原生向量列宽度）：全新存储上的并发启动或注册至多绑定单个 profile；使用不同 profile 或维度（包括同维度不同模型冲突）启动已有绑定、
+旧版或存量存储时直接失败拒绝，且不修改现有向量列、chunks 或元数据；恢复原 `POWERCONTEXT_KB_MODEL` 后，原索引仍可正常使用。
+首期不提供在线换模型与自动迁移；同 profile 的索引修复从已提交 chunks 重建。知识库设置接口在与部署 profile 一致时返回当前生效的
+`embedding_model`。解析／切块配置可按 Scope 保存并固定到请求。
 
 ## 5. 框架消费、状态与失败处理
 
@@ -381,6 +387,7 @@ setup 调用插件自己的幂等初始化及 schema 版本检查；升级迁移
 - 编辑／forget 与 generate 竞争，不覆盖人工编辑、不恢复 deprecated；原文和历史保留。
 - 准备索引后 core 回滚，旧版本仍可检索；候选过滤、精确 chunk 读取、通用 search 和 Prepared Context。
 - 插件模型指纹不匹配明确失败，Server 主模型变化不改变插件向量空间。
+- 固定版本本地模型选择（`POWERCONTEXT_KB_MODEL`）、并发启动／注册下的存储层部署级 profile 绑定、同维度不同模型与维度不匹配时的拒绝（不修改原生 `kb_search` 列或存量 chunks），以及恢复原模型后存量历史索引的完整可用性。
 
 固定 oceanbase/oceanbase 文档 commit 做 Markdown 小样本，配合真实文字图片；mock 不能代替真实 OCR 和三后端验收。
 #2441 覆盖空间／默认／接入配置，#2442 覆盖框架消费／解析／发布，#2443 覆盖跨库检索／编辑／Dashboard，

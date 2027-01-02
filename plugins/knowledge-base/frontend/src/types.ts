@@ -24,6 +24,7 @@ export type KB = {
     summary: string;
     chunking: { max_chars: number; overlap: number };
     embedding_profile: string;
+    embedding_model?: string;
   };
 };
 export type Ref = { artifact_id: string; revision: number; scope_id: string };

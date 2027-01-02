@@ -82,7 +82,9 @@ export function Settings({ kb }: { kb: KB }) {
           </Button>
         </Form>
         <Typography.Text type="secondary">
-          向量模型：BAAI/bge-small-zh-v1.5。本期使用插件独立配置，不支持在运行中切换模型。
+          {kb.value.embedding_model
+            ? `向量模型：${kb.value.embedding_model}。本期使用插件独立配置，不支持在运行中切换模型。`
+            : "向量模型由插件独立配置，不支持在运行中切换模型。"}
         </Typography.Text>
       </Flex>
     </Card>
