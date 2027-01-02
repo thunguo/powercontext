@@ -87,6 +87,22 @@ export const messages = {
     chooseSpace: "选择记忆空间",
     chooseSpaceHint: "请使用顶部的空间选择器继续。",
     restartScopeSearch: "从第一页重新查找",
+    searchSpacesPlaceholder: "按名称搜索空间…",
+    searchSpacesLabel: "按名称搜索空间",
+    clearSpaceSearch: "清空搜索",
+    matchingSpacesHeading: "匹配的空间",
+    availableSpacesHeading: "可用空间",
+    currentSpaceHeading: "当前空间",
+    noMatchingSpaces: (query: string) => `未找到名称包含“${query}”的空间。`,
+    noAccessibleSpaces: "当前没有可访问的空间。",
+    spaceListUnavailable: "当前连接无权列出或按名称搜索空间。",
+    retrySpaceSearch: "重试查找",
+    loadMoreSpaces: "加载更多空间",
+    searchingSpaces: "正在搜索空间…",
+    spaceSearchResultsAnnouncement: (count: number, hasMore: boolean) =>
+      hasMore
+        ? `已显示 ${count} 个空间，还有更多结果。`
+        : `已显示 ${count} 个空间。`,
     operationPending: "操作正在进行，请稍候…",
     connectionsEmptyHint:
       "填写右侧配置并保存，再显式检查和启用连接。保存配置不会激活连接。",
@@ -324,6 +340,23 @@ export const messages = {
     chooseSpace: "Choose a memory space",
     chooseSpaceHint: "Use the space picker above to continue.",
     restartScopeSearch: "Search again from the first page",
+    searchSpacesPlaceholder: "Search spaces by name…",
+    searchSpacesLabel: "Search spaces by name",
+    clearSpaceSearch: "Clear search",
+    matchingSpacesHeading: "Matching spaces",
+    availableSpacesHeading: "Available spaces",
+    currentSpaceHeading: "Current space",
+    noMatchingSpaces: (query: string) => `No spaces match "${query}".`,
+    noAccessibleSpaces: "No accessible spaces found.",
+    spaceListUnavailable:
+      "Space search is unavailable without list permission.",
+    retrySpaceSearch: "Retry search",
+    loadMoreSpaces: "Load more spaces",
+    searchingSpaces: "Searching spaces…",
+    spaceSearchResultsAnnouncement: (count: number, hasMore: boolean) =>
+      hasMore
+        ? `Showing ${count} spaces, more available.`
+        : `Showing ${count} spaces.`,
     operationPending: "An operation is in progress. Please wait…",
     connectionsEmptyHint:
       "Fill in and save a configuration, then explicitly check and activate it. Saving does not activate a connection.",
