@@ -38,9 +38,9 @@ limitations under the License.
     setFeedback(root, message);
   }
 
-  function clearAccessLost(sourceRoot, allScopes = false) {
-    const scope = sourceRoot.dataset.scope;
-    const fallbackMessage = sourceRoot.dataset.denied || '';
+  function clearAccessLost(sourceRoot = null, allScopes = false) {
+    const scope = sourceRoot?.dataset.scope;
+    const fallbackMessage = sourceRoot?.dataset.denied || '';
     for (const [instanceRoot, instanceState] of instances) {
       if (!instanceRoot.isConnected) {
         clearAll(instanceRoot, instanceState);
@@ -49,6 +49,20 @@ limitations under the License.
       }
       if (!allScopes && instanceRoot.dataset.scope !== scope) continue;
       clearAll(instanceRoot, instanceState, instanceRoot.dataset.denied || fallbackMessage);
+    }
+  }
+
+  function resumeNavigation(xhr = null) {
+    for (const [root, state] of instances) {
+      if (!root.isConnected) {
+        clearAll(root, state);
+        instances.delete(root);
+        continue;
+      }
+      if (!state.suspended) continue;
+      if (state.navigation !== null && state.navigation !== xhr) continue;
+      state.navigation = null;
+      state.suspended = false;
     }
   }
 
@@ -262,6 +276,10 @@ limitations under the License.
     });
   }
 
+  document.addEventListener('dashboard:session-expired', () => {
+    clearAccessLost(null, true);
+  });
+
   document.addEventListener('change', event => {
     if (event.target?.id !== 'scope') return;
     const nextScope = event.target.value || '';
@@ -295,7 +313,10 @@ limitations under the License.
   });
 
   document.addEventListener('htmx:afterRequest', event => {
-    const {xhr} = event.detail;
+    const xhr = event.detail?.xhr || null;
+    if (xhr?.status === 401) {
+      clearAccessLost(null, true);
+    }
     for (const [root, state] of instances) {
       if (!root.isConnected || !state.suspended || state.navigation !== xhr) continue;
       state.navigation = null;
@@ -315,7 +336,35 @@ limitations under the License.
   document.addEventListener('htmx:beforeHistorySave', () => {
     for (const [root, state] of instances) {
       state.suspended = true;
+      state.navigation = null;
       clearAll(root, state);
+    }
+  });
+
+  document.addEventListener('htmx:historyCacheMiss', event => {
+    const xhr = event.detail?.xhr || null;
+    for (const [root, state] of instances) {
+      if (!root.isConnected) {
+        clearAll(root, state);
+        instances.delete(root);
+        continue;
+      }
+      state.suspended = true;
+      state.navigation = xhr;
+      clearAll(root, state);
+    }
+    if (xhr && typeof xhr.addEventListener === 'function') {
+      const onFail = () => resumeNavigation(xhr);
+      xhr.addEventListener('error', onFail, {once: true});
+      xhr.addEventListener('abort', onFail, {once: true});
+    }
+  });
+
+  document.addEventListener('htmx:historyCacheMissLoadError', event => {
+    const xhr = event.detail?.xhr || null;
+    resumeNavigation(xhr);
+    if (xhr?.status === 401) {
+      clearAccessLost(null, true);
     }
   });
 

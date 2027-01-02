@@ -68,6 +68,9 @@ limitations under the License.
         credentials: 'same-origin', cache: 'no-store', signal: controller.signal,
       });
       if ([401, 403, 404].includes(response.status)) {
+        if (response.status === 401 && root.isConnected && state.controller === controller && !state.suspended) {
+          document.dispatchEvent(new CustomEvent('dashboard:session-expired'));
+        }
         await closeDrawer(root);
         if (!root.isConnected || state.controller !== controller || state.suspended) return;
         result.replaceChildren();

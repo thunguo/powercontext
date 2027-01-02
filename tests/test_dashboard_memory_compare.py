@@ -1551,3 +1551,565 @@ const compareAccessLostHtml = scope =>
     )
     assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
     assert json.loads(result.stdout.strip()) == {"ok": True}
+
+
+def test_memory_compare_script_propagates_scope_picker_401_and_resumes_after_history_restore_error(
+    dashboard: TestClient,
+) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to execute memory-compare.js")
+    scope = create_scope(dashboard, "Script regression scope")["scope_id"]
+    mem = _create_memory(dashboard, scope, "Project requires Python 3.11.")
+    page = dashboard.get(
+        "/dashboard/notes",
+        params={"scope": scope, "artifact": mem["artifact_id"], "revision": mem["revision"], "lang": "en"},
+    )
+    assert page.status_code == 200, page.text
+    picker_marker = '<div class="scope-picker"'
+    assert picker_marker in page.text
+    picker_html = page.text.split(picker_marker, 1)[1]
+    assert "<script>" in picker_html
+    picker_script = picker_html.split("<script>", 1)[1].split("</script>", 1)[0]
+    assert "dashboard:session-expired" in picker_script
+
+    script_path = Path(__file__).resolve().parents[1] / "src/powercontext/server/dashboard/static/memory-compare.js"
+    harness = r"""
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+
+function attrToDatasetKey(name) {
+  return name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+}
+
+function selectorAttr(selector) {
+  const match = selector.match(/^\[([a-z0-9-]+)\]$/i);
+  if (!match) throw new Error(`Unsupported selector: ${selector}`);
+  return match[1];
+}
+
+class FakeElement {
+  constructor(tagName, attrs = {}) {
+    this.tagName = tagName.toUpperCase();
+    this.attrs = {};
+    this.dataset = {};
+    this.children = [];
+    this.parentNode = null;
+    this.textContent = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.isConnected = true;
+    this.listeners = new Map();
+    for (const [key, value] of Object.entries(attrs)) {
+      this.setAttribute(key, value);
+    }
+  }
+
+  setAttribute(name, value) {
+    const str = String(value);
+    this.attrs[name] = str;
+    if (name.startsWith('data-')) {
+      this.dataset[attrToDatasetKey(name)] = str;
+    }
+  }
+
+  removeAttribute(name) {
+    delete this.attrs[name];
+    if (name.startsWith('data-')) {
+      delete this.dataset[attrToDatasetKey(name)];
+    }
+  }
+
+  getAttribute(name) {
+    return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+  }
+
+  appendChild(child) {
+    if (child && child.isFragment) {
+      for (const item of child.children) this.appendChild(item);
+      return child;
+    }
+    child.parentNode = this;
+    child.isConnected = this.isConnected;
+    this.children.push(child);
+    return child;
+  }
+
+  replaceChildren(...nodes) {
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    for (const node of nodes) this.appendChild(node);
+  }
+
+  contains(target) {
+    let cur = target;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  matches(selector) {
+    return selector.split(',').some(part => {
+      const trimmed = part.trim();
+      if (trimmed.startsWith('#')) return this.attrs.id === trimmed.slice(1);
+      if (trimmed === 'form' || trimmed === 'select') return this.tagName === trimmed.toUpperCase();
+      const attr = selectorAttr(trimmed);
+      return Object.prototype.hasOwnProperty.call(this.attrs, attr);
+    });
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur) {
+      if (cur.matches(selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const found = [];
+    const walk = node => {
+      for (const child of node.children) {
+        if (child.matches(selector)) found.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return found;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+
+  addEventListener(type, fn, opts = {}) {
+    if (opts && opts.signal) {
+      if (opts.signal.aborted) return;
+      opts.signal.addEventListener('abort', () => {
+        const list = this.listeners.get(type) || [];
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      });
+    }
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(fn);
+  }
+
+  on(type, fn) {
+    this.addEventListener(type, fn);
+  }
+
+  dispatchEvent(event) {
+    for (const fn of [...(this.listeners.get(event.type) || [])]) fn(event);
+    return true;
+  }
+
+  click() {
+    let cur = this;
+    const event = { target: this, preventDefault() {} };
+    while (cur) {
+      for (const fn of cur.listeners.get('click') || []) fn(event);
+      cur = cur.parentNode;
+    }
+  }
+}
+
+function parseMiniFragment(html) {
+  const fragment = { isFragment: true, children: [] };
+  const root = new FakeElement('div');
+  const dataAttrs = [...html.matchAll(/data-([a-z0-9-]+)="([^"]*)"/gi)];
+  for (const [, name, value] of dataAttrs) {
+    root.setAttribute(`data-${name}`, value);
+  }
+  if (html.includes('data-similar-fragment')) {
+    root.setAttribute('data-similar-fragment', '');
+    const btnA = new FakeElement('button', {
+      'data-compare-trigger': '',
+      'data-compare-url': '/dashboard/notes/compare?right_artifact=art_2&right_revision=1',
+      'aria-pressed': 'false',
+    });
+    root.appendChild(btnA);
+  }
+  if (html.includes('data-compare-fragment')) {
+    root.setAttribute('data-compare-fragment', '');
+    const closeBtn = new FakeElement('button', { 'data-compare-close': '' });
+    root.appendChild(closeBtn);
+  }
+  fragment.children.push(root);
+  fragment.querySelector = sel => (root.matches(sel) ? root : root.querySelector(sel));
+  return fragment;
+}
+
+function makeCompareRoot(scope) {
+  const root = new FakeElement('section', {
+    'data-memory-compare': '',
+    'data-scope': scope,
+    'data-artifact': 'art_1',
+    'data-revision': '1',
+    'data-similar-url': `/dashboard/notes/similar?scope=${scope}`,
+    'data-loading': 'Searching similar...',
+    'data-error': 'Search failed',
+    'data-denied': 'Access lost',
+    'data-retry': 'Retry',
+    'data-compare-loading': 'Loading comparison...',
+    'data-compare-error': 'Compare failed',
+  });
+  const searchBtn = new FakeElement('button', { 'data-similar-search': '' });
+  const feedback = new FakeElement('p', { 'data-similar-feedback': '' });
+  feedback.hidden = true;
+  const results = new FakeElement('div', { 'data-similar-results': '' });
+  const panel = new FakeElement('div', { 'data-compare-panel': '' });
+  root.appendChild(searchBtn);
+  root.appendChild(feedback);
+  root.appendChild(results);
+  root.appendChild(panel);
+  return { root, searchBtn, feedback, results, panel };
+}
+
+function makeFakeXhr(status = 0) {
+  const listeners = new Map();
+  return {
+    status,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    emit(type) {
+      for (const fn of [...(listeners.get(type) || [])]) fn({ type });
+    },
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
+const scopeId = process.argv[3];
+const workspace = new FakeElement('div', { id: 'workspace' });
+const scopeForm = new FakeElement('form');
+const scopePicker = new FakeElement('div', { 'data-no-results': 'No matches' });
+const scopeSelect = new FakeElement('select', { id: 'scope' });
+const switchError = new FakeElement('p', { 'data-scope-switch-error': '' });
+switchError.hidden = true;
+const scopeError = new FakeElement('p', { 'data-scope-error': '' });
+scopeError.hidden = true;
+scopePicker.appendChild(scopeSelect);
+scopePicker.appendChild(switchError);
+scopeForm.appendChild(scopePicker);
+scopeForm.appendChild(scopeError);
+workspace.appendChild(scopeForm);
+
+const wide = makeCompareRoot(scopeId);
+const narrow = makeCompareRoot(scopeId);
+const otherScope = makeCompareRoot('scope-other');
+workspace.appendChild(wide.root);
+workspace.appendChild(narrow.root);
+workspace.appendChild(otherScope.root);
+const allRoots = [wide.root, narrow.root, otherScope.root];
+
+const docListeners = new Map();
+function dispatchDoc(type, detail = undefined) {
+  const event = { type, detail };
+  for (const fn of [...(docListeners.get(type) || [])]) fn(event);
+}
+
+global.CustomEvent = class CustomEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    this.detail = init.detail;
+  }
+};
+global.location = { href: `http://testserver/dashboard/notes?scope=${scopeId}`, pathname: '/dashboard/notes' };
+global.document = {
+  querySelectorAll(selector) {
+    if (selector === '[data-memory-compare]') return allRoots;
+    return [];
+  },
+  createElement(tag) {
+    if (tag === 'template') {
+      const tpl = { content: null };
+      Object.defineProperty(tpl, 'innerHTML', {
+        set(html) {
+          tpl.content = parseMiniFragment(html);
+        },
+      });
+      return tpl;
+    }
+    return new FakeElement(tag);
+  },
+  addEventListener(type, fn) {
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  },
+  dispatchEvent(event) {
+    dispatchDoc(event.type, event.detail);
+    return true;
+  },
+};
+
+let tomSelectInstance = null;
+global.TomSelect = class FakeTomSelect {
+  constructor(el, config) {
+    this.el = el;
+    this.config = config;
+    this.options = {};
+    this.value = scopeId;
+    this.destroyed = false;
+    tomSelectInstance = this;
+  }
+  getUrl(query) {
+    return this.config.firstUrl.call(this, query);
+  }
+  setNextUrl() {}
+  addOption(opt) {
+    this.options[opt.scope_id] = opt;
+  }
+  updateOption(id, opt) {
+    this.options[id] = opt;
+  }
+  getValue() {
+    return this.value;
+  }
+  setValue(val) {
+    this.value = val;
+  }
+  blur() {}
+  destroy() {
+    this.destroyed = true;
+  }
+  triggerLoad(query) {
+    return new Promise(resolve => {
+      this.config.load.call(this, query, items => resolve(items || []));
+    });
+  }
+};
+
+global.me = (selector, parent) => {
+  if (!selector) {
+    return { run(fn) { fn(scopePicker); } };
+  }
+  return parent.querySelector(selector);
+};
+
+const fetchQueue = [];
+global.fetch = (url, opts) => {
+  const next = fetchQueue.shift();
+  assert.ok(next, `Unexpected fetch: ${url}`);
+  return next(url, opts);
+};
+
+// Mount memory-compare.js and execute the real rendered scope-options.html script.
+eval(fs.readFileSync(process.argv[1], 'utf8'));
+dispatchDoc('DOMContentLoaded');
+eval(process.argv[2]);
+assert.ok(tomSelectInstance, 'Scope picker TomSelect should initialize');
+
+const similarHtml = scope =>
+  `<div data-similar-fragment data-scope="${scope}" data-artifact="art_1" data-revision="1"></div>`;
+const compareHtml = scope =>
+  `<section data-compare-fragment data-scope="${scope}" data-left-artifact="art_1" data-left-revision="1" data-right-artifact="art_2" data-right-revision="1"></section>`;
+
+(async () => {
+  // --- Thread 1: Held 200 comparison + visible suggestion, then /dashboard/scope-options returns 401 ---
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  wide.searchBtn.click();
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  narrow.searchBtn.click();
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml('scope-other') }));
+  otherScope.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+  assert.equal(narrow.results.children.length, 1);
+  assert.equal(otherScope.results.children.length, 1);
+
+  const heldCompare = deferred();
+  let heldCompareAborted = false;
+  fetchQueue.push((_url, opts) => {
+    opts.signal.addEventListener('abort', () => {
+      heldCompareAborted = true;
+    });
+    return heldCompare.promise;
+  });
+  wide.results.querySelector('[data-compare-trigger]').click();
+
+  // Scope picker search receives HTTP 401 after session expiry.
+  fetchQueue.push(async url => {
+    assert.ok(url.startsWith('/dashboard/scope-options?'), `Expected scope-options URL, got ${url}`);
+    return { ok: false, status: 401, json: async () => ({ error: { code: 'unauthenticated' } }) };
+  });
+  await tomSelectInstance.triggerLoad('expired-session-search');
+  await flush();
+
+  assert.equal(heldCompareAborted, true);
+  assert.equal(scopeError.hidden, false);
+  assert.equal(wide.results.children.length, 0);
+  assert.equal(wide.panel.children.length, 0);
+  assert.equal(wide.feedback.textContent, 'Access lost');
+  assert.equal(narrow.results.children.length, 0);
+  assert.equal(narrow.panel.children.length, 0);
+  assert.equal(narrow.feedback.textContent, 'Access lost');
+  assert.equal(otherScope.results.children.length, 0);
+  assert.equal(otherScope.feedback.textContent, 'Access lost');
+
+  // Releasing the previously held 200 comparison response must NOT display the comparison or restore suggestions.
+  heldCompare.resolve({ status: 200, text: async () => compareHtml(scopeId) });
+  await flush();
+  assert.equal(wide.panel.children.length, 0);
+  assert.equal(wide.results.children.length, 0);
+  assert.equal(wide.feedback.textContent, 'Access lost');
+
+  // Non-401 scope picker failure (e.g. 503) must NOT clear authorized panels or abort in-flight compare fetches.
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  wide.searchBtn.click();
+  await flush();
+  const pendingCompareDuring503 = deferred();
+  let compareAbortedOn503 = false;
+  fetchQueue.push((_url, opts) => {
+    opts.signal.addEventListener('abort', () => {
+      compareAbortedOn503 = true;
+    });
+    return pendingCompareDuring503.promise;
+  });
+  wide.results.querySelector('[data-compare-trigger]').click();
+
+  fetchQueue.push(async () => ({ ok: false, status: 503, json: async () => ({}) }));
+  await tomSelectInstance.triggerLoad('transient-503');
+  await flush();
+  assert.equal(compareAbortedOn503, false);
+  assert.equal(wide.results.children.length, 1);
+
+  pendingCompareDuring503.resolve({ status: 200, text: async () => compareHtml(scopeId) });
+  await flush();
+  assert.equal(wide.panel.children.length, 1);
+
+  // --- Thread 2: Failed Back/Forward history restoration (503) resumes controls while preserving cleared state ---
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  narrow.searchBtn.click();
+  await flush();
+  assert.equal(narrow.results.children.length, 1);
+
+  const pendingBeforeBack = deferred();
+  let pendingBeforeBackAborted = false;
+  fetchQueue.push((_url, opts) => {
+    opts.signal.addEventListener('abort', () => {
+      pendingBeforeBackAborted = true;
+    });
+    return pendingBeforeBack.promise;
+  });
+  wide.results.querySelector('[data-compare-trigger]').click();
+
+  const historyXhr503 = makeFakeXhr(503);
+  dispatchDoc('htmx:beforeHistorySave', { path: `/dashboard/notes?scope=${scopeId}` });
+  dispatchDoc('htmx:historyCacheMiss', { path: `/dashboard/notes?scope=${scopeId}`, xhr: historyXhr503 });
+
+  assert.equal(pendingBeforeBackAborted, true);
+  assert.equal(wide.results.children.length, 0);
+  assert.equal(wide.panel.children.length, 0);
+  assert.equal(narrow.results.children.length, 0);
+  assert.equal(narrow.panel.children.length, 0);
+  assert.equal(wide.searchBtn.disabled, false);
+
+  // While history restoration is in flight, clicking Find must stay suspended and issue zero fetches.
+  wide.searchBtn.click();
+  assert.equal(fetchQueue.length, 0);
+
+  // History restoration fails with 503 via htmx:historyCacheMissLoadError (no htmx:afterRequest).
+  dispatchDoc('htmx:historyCacheMissLoadError', { path: `/dashboard/notes?scope=${scopeId}`, xhr: historyXhr503 });
+
+  // Cleared results remain cleared, and a late pre-Back response is still rejected.
+  pendingBeforeBack.resolve({ status: 200, text: async () => compareHtml(scopeId) });
+  await flush();
+  assert.equal(wide.results.children.length, 0);
+  assert.equal(wide.panel.children.length, 0);
+
+  // Controls are resumed: clicking Find and Compare now issues fresh requests and renders results.
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  wide.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+
+  fetchQueue.push(async () => ({ status: 200, text: async () => compareHtml(scopeId) }));
+  wide.results.querySelector('[data-compare-trigger]').click();
+  await flush();
+  assert.equal(wide.panel.children.length, 1);
+
+  // Overlapping history restorations: an earlier failing XHR must not resume while a newer XHR is still in flight.
+  const historyFirst = makeFakeXhr(503);
+  const historySecond = makeFakeXhr(503);
+  dispatchDoc('htmx:beforeHistorySave', {});
+  dispatchDoc('htmx:historyCacheMiss', { xhr: historyFirst });
+  dispatchDoc('htmx:beforeHistorySave', {});
+  dispatchDoc('htmx:historyCacheMiss', { xhr: historySecond });
+
+  dispatchDoc('htmx:historyCacheMissLoadError', { xhr: historyFirst });
+  wide.searchBtn.click(); // Still suspended for historySecond.
+  assert.equal(fetchQueue.length, 0);
+
+  dispatchDoc('htmx:historyCacheMissLoadError', { xhr: historySecond });
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  wide.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+
+  // Direct htmx:beforeHistorySave -> htmx:historyCacheMissLoadError (without htmx:historyCacheMiss) also resumes.
+  dispatchDoc('htmx:beforeHistorySave', {});
+  dispatchDoc('htmx:historyCacheMissLoadError', { xhr: makeFakeXhr(503) });
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  wide.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+
+  // History restoration failing with 401 shows Access lost and keeps controls resumed.
+  const historyXhr401 = makeFakeXhr(401);
+  dispatchDoc('htmx:beforeHistorySave', {});
+  dispatchDoc('htmx:historyCacheMiss', { xhr: historyXhr401 });
+  dispatchDoc('htmx:historyCacheMissLoadError', { xhr: historyXhr401 });
+  assert.equal(wide.results.children.length, 0);
+  assert.equal(wide.feedback.textContent, 'Access lost');
+
+  // Network error on historyCacheMiss XHR also resumes controls.
+  const historyNetErr = makeFakeXhr(0);
+  dispatchDoc('htmx:beforeHistorySave', {});
+  dispatchDoc('htmx:historyCacheMiss', { xhr: historyNetErr });
+  historyNetErr.emit('error');
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml(scopeId) }));
+  wide.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+
+  // Cleaned-up Scope picker receiving a late 401 must NOT clear mounted comparisons.
+  const stalePicker401 = deferred();
+  fetchQueue.push(() => stalePicker401.promise);
+  const loadPromise = tomSelectInstance.triggerLoad('stale-before-cleanup');
+  scopePicker.isConnected = false;
+  scopePicker.dispatchEvent({ type: 'htmx:beforeCleanupElement', detail: { elt: scopePicker } });
+  stalePicker401.resolve({ ok: false, status: 401, json: async () => ({}) });
+  await loadPromise;
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+
+  assert.equal(fetchQueue.length, 0);
+  console.log(JSON.stringify({ ok: true }));
+})().catch(error => {
+  console.error(error);
+  process.exit(1);
+});
+"""
+    result = subprocess.run(
+        [node, "-e", harness, str(script_path), picker_script, scope],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, f"stdout={result.stdout}\nstderr={result.stderr}"
+    assert json.loads(result.stdout.strip()) == {"ok": True}
