@@ -313,7 +313,9 @@ async def fetch_skill_package_manifest(
             # the exact authorized revision read before reporting instruction-only state.
             try:
                 record = await api.artifact_revision(scope, "skill", artifact_id, revision)
-            except ReadError:
+            except ReadError as fallback_error:
+                if fallback_error.status in {401, 403, 404}:
+                    raise fallback_error from None
                 raise error from None
             content = record.get("content")
             if isinstance(content, Mapping) and content.get("package") is None:

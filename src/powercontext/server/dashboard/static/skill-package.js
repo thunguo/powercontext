@@ -324,22 +324,29 @@ limitations under the License.
       return {ok: false, kind, ...(extra.reason ? {reason: extra.reason} : {})};
     }
 
-    function reportHttpFailure(status, payload = null, override = {}) {
+    function reportHttpFailure(status, payload = null, override = {}, options = {}) {
       const target = resolveTarget(override);
-      state.suspended = false;
-      state.scope = target.scope;
-      state.artifact = target.artifact;
-      state.revision = target.revision;
+      const keepSuspended = Boolean(options.suspend);
+      state.suspended = keepSuspended;
+      if (!keepSuspended) {
+        state.scope = target.scope;
+        state.artifact = target.artifact;
+        state.revision = target.revision;
+      }
       const kind = classifyHttpError(status, payload);
-      return failRequest('manifest_error', kind, target, {status});
+      if (keepSuspended) {
+        invalidateOutstandingReads();
+      }
+      return failRequest('manifest_error', kind, target, {status, suspended: keepSuspended});
     }
 
     function clear(reason = 'cleared') {
-      state.suspended = reason === 'scope_change' || reason === 'unmount';
+      state.suspended = reason === 'scope_change' || reason === 'unmount' || reason === 'history_restore';
       invalidateOutstandingReads();
       onStateChange({
         type: 'cleared',
         reason,
+        suspended: state.suspended,
         scope: state.scope,
         artifact: state.artifact,
         revision: state.revision,
@@ -384,9 +391,9 @@ limitations under the License.
     }
 
     async function loadManifest(override = {}) {
+      if (state.suspended) return {stale: true};
       const target = resolveTarget(override);
       if (override.skillName !== undefined) state.skillName = String(override.skillName || '');
-      state.suspended = false;
       state.scope = target.scope;
       state.artifact = target.artifact;
       state.revision = target.revision;
@@ -441,6 +448,7 @@ limitations under the License.
     }
 
     async function selectRevision(nextRevision, extra = {}) {
+      if (state.suspended) return {stale: true};
       abortChannel('download');
       return loadManifest({
         scope: extra.scope !== undefined ? extra.scope : state.scope,
@@ -480,13 +488,17 @@ limitations under the License.
           manifest = manifestResult.payload;
         }
 
-        const downloadUrl = buildEndpointUrl(downloadEndpoint, {
+        const useWebCrypto = hasWebCryptoDigest(subtle);
+        const downloadParams = {
           scope: target.scope,
           artifact: target.artifact,
           revision: target.revision,
-          format: 'json',
           lang: state.lang,
-        });
+        };
+        if (useWebCrypto) {
+          downloadParams.format = 'json';
+        }
+        const downloadUrl = buildEndpointUrl(downloadEndpoint, downloadParams);
         const response = await fetchImpl(downloadUrl, {
           credentials: 'same-origin',
           cache: 'no-store',
@@ -496,7 +508,9 @@ limitations under the License.
 
         const contentType = response.headers && typeof response.headers.get === 'function'
           ? String(response.headers.get('content-type') || '').toLowerCase()
-          : 'application/json';
+          : useWebCrypto
+            ? 'application/json'
+            : 'application/zip';
 
         if (!response.ok) {
           const payload = await readJsonSafely(response, req.signal);
@@ -511,7 +525,7 @@ limitations under the License.
         if (contentType.includes('application/zip')) {
           bytes = new Uint8Array(await response.arrayBuffer());
           if (!req.isCurrent()) return {stale: true};
-        } else {
+        } else if (useWebCrypto) {
           const payload = await response.json();
           if (!req.isCurrent()) return {stale: true};
           if (
@@ -539,17 +553,39 @@ limitations under the License.
           if (typeof payload.filename === 'string' && payload.filename) {
             filename = payload.filename;
           }
+        } else {
+          return failRequest('download_error', 'transfer', target);
         }
 
-        const verified = await verifyArchiveIntegrity(
-          bytes,
-          manifest.package.archive_size,
-          manifest.package.archive_digest,
-          subtle
-        );
-        if (!req.isCurrent()) return {stale: true};
-        if (!verified.ok) {
-          return failRequest('download_error', 'integrity', target, {reason: verified.reason});
+        let verifiedSize;
+        let verifiedDigest;
+        if (useWebCrypto) {
+          const verified = await verifyArchiveIntegrity(
+            bytes,
+            manifest.package.archive_size,
+            manifest.package.archive_digest,
+            subtle
+          );
+          if (!req.isCurrent()) return {stale: true};
+          if (!verified.ok) {
+            return failRequest('download_error', 'integrity', target, {reason: verified.reason});
+          }
+          verifiedSize = verified.size;
+          verifiedDigest = verified.digest;
+        } else {
+          if (
+            !(bytes instanceof Uint8Array) ||
+            bytes.byteLength === 0 ||
+            !Number.isInteger(manifest.package.archive_size) ||
+            manifest.package.archive_size <= 0 ||
+            bytes.byteLength !== manifest.package.archive_size
+          ) {
+            return failRequest('download_error', 'integrity', target, {
+              reason: bytes instanceof Uint8Array && bytes.byteLength > 0 ? 'size_mismatch' : 'empty_archive',
+            });
+          }
+          verifiedSize = bytes.byteLength;
+          verifiedDigest = normalizeSha256Digest(manifest.package.archive_digest);
         }
 
         if (typeof saveFile === 'function') {
@@ -561,10 +597,10 @@ limitations under the License.
           artifact: target.artifact,
           revision: target.revision,
           filename,
-          size: verified.size,
-          digest: verified.digest,
+          size: verifiedSize,
+          digest: verifiedDigest,
         });
-        return {ok: true, filename, size: verified.size, digest: verified.digest, bytes};
+        return {ok: true, filename, size: verifiedSize, digest: verifiedDigest, bytes};
       } catch (error) {
         if (isAbortError(error) || !req.isCurrent()) {
           return {stale: true};
@@ -780,6 +816,30 @@ limitations under the License.
       }
     }
 
+    function retryHistoryNavigation(path) {
+      try {
+        const currentUrl = new URL(location.href);
+        const destination = new URL(path || location.href, currentUrl);
+        if (destination.origin !== currentUrl.origin) {
+          if (typeof location.reload === 'function') location.reload();
+          return;
+        }
+        if (destination.href === currentUrl.href && typeof location.reload === 'function') {
+          location.reload();
+        } else if (typeof location.replace === 'function') {
+          location.replace(destination.href);
+        } else if (typeof location.assign === 'function') {
+          location.assign(destination.href);
+        } else if (typeof location.reload === 'function') {
+          location.reload();
+        } else {
+          location.href = destination.href;
+        }
+      } catch {
+        if (typeof location.reload === 'function') location.reload();
+      }
+    }
+
     function bindRoot(root) {
       if (instances.has(root)) return;
       const labels = readJsonScript(root, '[data-skill-package-labels]') || {};
@@ -791,6 +851,7 @@ limitations under the License.
       const body = root.querySelector('[data-skill-package-body]');
       const container = root.closest('.skill-reading') || document;
       const historyDownloadLinks = Array.from(container.querySelectorAll('#revision-history [data-skill-package-download]'));
+      const historyPreviewButtons = Array.from(container.querySelectorAll('[data-skill-package-preview]'));
 
       function setFeedback(text, isError) {
         if (!feedback) return;
@@ -804,6 +865,12 @@ limitations under the License.
         if (downloadLink) downloadLink.hidden = !canDownloadCard;
         for (const link of historyDownloadLinks) {
           link.hidden = !canDownloadHistory;
+        }
+      }
+
+      function setPreviewEnabled(enabled) {
+        for (const button of historyPreviewButtons) {
+          button.disabled = !enabled;
         }
       }
 
@@ -848,12 +915,17 @@ limitations under the License.
             body?.replaceChildren();
             setFeedback('', false);
             setDownloadVisibility(false, false);
+            if (event.suspended) {
+              setPreviewEnabled(false);
+              if (retryButton) retryButton.hidden = true;
+            }
             return;
           }
           if (event.type === 'manifest_loading') {
             root.setAttribute('aria-busy', 'true');
             root.dataset.packageState = 'loading';
             syncHeader(event.scope, event.artifact, event.revision, false, false);
+            setPreviewEnabled(true);
             body?.replaceChildren();
             setFeedback(formatTemplate(labels.loading, {revision: event.revision}), false);
             if (retryButton) retryButton.hidden = true;
@@ -863,6 +935,7 @@ limitations under the License.
             root.removeAttribute('aria-busy');
             root.dataset.packageState = 'packaged';
             syncHeader(event.scope, event.artifact, event.revision, true, true);
+            setPreviewEnabled(true);
             setFeedback('', false);
             if (retryButton) retryButton.hidden = false;
             if (body) renderManifestDom(body, labels, event);
@@ -872,6 +945,7 @@ limitations under the License.
             root.removeAttribute('aria-busy');
             root.dataset.packageState = 'instruction_only';
             syncHeader(event.scope, event.artifact, event.revision, false, true);
+            setPreviewEnabled(true);
             setFeedback('', false);
             if (retryButton) retryButton.hidden = true;
             if (body) renderInstructionOnlyDom(body, labels);
@@ -880,7 +954,9 @@ limitations under the License.
           if (event.type === 'manifest_error') {
             root.removeAttribute('aria-busy');
             root.dataset.packageState = 'error';
-            syncHeader(event.scope, event.artifact, event.revision, false, !isAccessDeniedKind(event.kind));
+            const canDownloadHistory = !event.suspended && !isAccessDeniedKind(event.kind);
+            syncHeader(event.scope, event.artifact, event.revision, false, canDownloadHistory);
+            setPreviewEnabled(!event.suspended);
             body?.replaceChildren();
             setFeedback(errorMessageForKind(labels, event.kind), true);
             if (retryButton) retryButton.hidden = false;
@@ -909,7 +985,7 @@ limitations under the License.
         },
       });
 
-      const entry = {controller, navigation: null, historyRestoreXhr: null};
+      const entry = {controller, navigation: null, historyRestoreXhr: null, historyRestoreFailedPath: null};
       instances.set(root, entry);
 
       if (downloadLink) {
@@ -924,7 +1000,6 @@ limitations under the License.
               lang: root.dataset.lang || 'en',
             })
           );
-          if (!hasWebCryptoDigest()) return;
           event.preventDefault();
           void controller.downloadRevision(current.revision, {
             scope: current.scope,
@@ -935,6 +1010,13 @@ limitations under the License.
 
       if (retryButton) {
         retryButton.addEventListener('click', () => {
+          if (entry.historyRestoreFailedPath) {
+            retryHistoryNavigation(entry.historyRestoreFailedPath);
+            return;
+          }
+          if (entry.historyRestoreXhr || controller.getState().suspended) {
+            return;
+          }
           const current = controller.getState();
           void controller.loadManifest({
             scope: current.scope,
@@ -944,10 +1026,13 @@ limitations under the License.
         });
       }
 
-      container.querySelectorAll('[data-skill-package-preview]').forEach(button => {
+      historyPreviewButtons.forEach(button => {
         if (button.dataset.skillPackageBound === '1') return;
         button.dataset.skillPackageBound = '1';
         button.addEventListener('click', () => {
+          if (button.disabled || entry.historyRestoreFailedPath || entry.historyRestoreXhr || controller.getState().suspended) {
+            return;
+          }
           const targetScope = button.dataset.scope || root.dataset.scope;
           const targetArtifact = button.dataset.artifact || root.dataset.artifact;
           const targetRevision = Number(button.dataset.revision);
@@ -975,7 +1060,6 @@ limitations under the License.
               lang: root.dataset.lang || 'en',
             })
           );
-          if (!hasWebCryptoDigest()) return;
           event.preventDefault();
           void controller.downloadRevision(targetRevision, {
             scope: targetScope,
@@ -989,7 +1073,9 @@ limitations under the License.
       const target = targetFromUrl(root, pathOverride);
       entry.navigation = null;
       entry.historyRestoreXhr = null;
+      entry.historyRestoreFailedPath = null;
       entry.controller.clear(reason);
+      entry.controller.resume();
       void entry.controller.loadManifest(target);
     }
 
@@ -1019,6 +1105,7 @@ limitations under the License.
         const searchChanged = url.search !== (location.search || '');
         if (url.pathname !== location.pathname || searchChanged || scopeChanged || artifactChanged || revisionChanged) {
           entry.navigation = event.detail.xhr;
+          entry.historyRestoreXhr = null;
           entry.controller.clear('scope_change');
         }
       }
@@ -1029,6 +1116,11 @@ limitations under the License.
       for (const [root, entry] of instances) {
         if (!root.isConnected || entry.navigation !== xhr) continue;
         entry.navigation = null;
+        if (entry.historyRestoreFailedPath) {
+          const target = targetFromUrl(root, entry.historyRestoreFailedPath);
+          entry.controller.reportHttpFailure((xhr && Number(xhr.status)) || 502, null, target, {suspend: true});
+          continue;
+        }
         if (xhr && (xhr.status === 401 || xhr.status === 403)) {
           entry.controller.reportHttpFailure(xhr.status);
           continue;
@@ -1053,9 +1145,11 @@ limitations under the License.
     });
 
     document.addEventListener('htmx:historyCacheMiss', event => {
+      const detail = event.detail || {};
       for (const [root, entry] of instances) {
         if (!root.isConnected) continue;
-        entry.historyRestoreXhr = event.detail ? event.detail.xhr || null : null;
+        entry.historyRestoreXhr = detail.xhr || null;
+        entry.historyRestoreFailedPath = null;
         entry.controller.clear('history_restore');
       }
     });
@@ -1067,8 +1161,10 @@ limitations under the License.
         if (!root.isConnected) continue;
         if (entry.historyRestoreXhr && detail.xhr && entry.historyRestoreXhr !== detail.xhr) continue;
         entry.historyRestoreXhr = null;
+        entry.historyRestoreFailedPath =
+          detail.path || `${location.pathname || ''}${location.search || ''}${location.hash || ''}`;
         const target = targetFromUrl(root, detail.path);
-        entry.controller.reportHttpFailure(status || 502, null, target);
+        entry.controller.reportHttpFailure(status || 502, null, target, {suspend: true});
       }
     });
 

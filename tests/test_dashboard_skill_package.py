@@ -503,6 +503,42 @@ def test_skill_package_enforces_exact_artifact_authorization_and_revocation(tmp_
     asyncio.run(scenario())
 
 
+def test_skill_package_fallback_preserves_auth_and_not_found_errors(dashboard: TestClient, monkeypatch) -> None:
+    scope = create_scope(dashboard, "Skill Package Fallback Errors")["scope_id"]
+    archive = _build_skill_zip(instructions="Verify fallback read preserves auth/not-found errors.")
+    ref = _propose_and_approve_package(dashboard, scope, archive)
+    params = {"scope": scope, "artifact": ref["artifact_id"], "revision": str(ref["revision"])}
+
+    async def fail_manifest_500(self, path, payload=None):
+        assert path == "/v1/skill/package/manifest", path
+        raise ReadError(500, "internal_error", request_id="req-manifest-500")
+
+    for fallback_status, fallback_code, expected_status, expected_kind in (
+        (403, "forbidden", 403, "forbidden"),
+        (401, "unauthorized", 401, "unauthorized"),
+        (404, "not_found", 404, "not_found"),
+        (503, "service_unavailable", 500, "transfer"),
+    ):
+
+        async def fail_revision(self, scope_id, family, artifact_id, revision, _s=fallback_status, _c=fallback_code):
+            raise ReadError(_s, _c, request_id=f"req-rev-{_s}")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(DashboardAPI, "read", fail_manifest_500)
+            patch.setattr(DashboardAPI, "artifact_revision", fail_revision)
+
+            manifest_resp = dashboard.get("/dashboard/skill-package/manifest", params=params)
+            assert manifest_resp.status_code == expected_status, (fallback_status, manifest_resp.text)
+            assert manifest_resp.json()["error"]["kind"] == expected_kind
+
+            download_resp = dashboard.get(
+                "/dashboard/skill-package/download",
+                params={**params, "format": "json"},
+            )
+            assert download_resp.status_code == expected_status, (fallback_status, download_resp.text)
+            assert download_resp.json()["error"]["kind"] == expected_kind
+
+
 def test_skill_package_static_asset_and_catalog_parity(dashboard: TestClient) -> None:
     asset = dashboard.get("/dashboard/static/skill-package.js")
     assert asset.status_code == 200
@@ -1056,9 +1092,29 @@ function mountInSandbox({ hasSubtle, fetchImpl }) {
     error_integrity: 'Integrity failed',
   });
   const historyPreviewRev1 = makeElement('button', {}, { scope: 'sc_1', artifact: 'sk_1', revision: '1' });
+  const historyPreviewRev2 = makeElement('button', {}, { scope: 'sc_1', artifact: 'sk_1', revision: '2' });
   const historyDownloadRev1 = makeElement('a', {
     href: '/dashboard/skill-package/download?scope=sc_1&artifact=sk_1&revision=1&lang=en',
   }, { scope: 'sc_1', artifact: 'sk_1', revision: '1' });
+
+  const downloadWaiters = [];
+  function waitForDownload(expectedCount = createdDownloads.length + 1, timeoutMs = 5000) {
+    if (createdDownloads.length >= expectedCount) {
+      return Promise.resolve(createdDownloads[expectedCount - 1]);
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for download #${expectedCount} (got ${createdDownloads.length})`));
+      }, timeoutMs);
+      downloadWaiters.push({
+        expectedCount,
+        resolve: entry => {
+          clearTimeout(timer);
+          resolve(entry);
+        },
+      });
+    });
+  }
 
   root.querySelector = selector => ({
     '[data-skill-package-labels]': labelsScript,
@@ -1071,7 +1127,7 @@ function mountInSandbox({ hasSubtle, fetchImpl }) {
   })[selector] || null;
   const container = {
     querySelectorAll(selector) {
-      if (selector === '[data-skill-package-preview]') return [historyPreviewRev1];
+      if (selector === '[data-skill-package-preview]') return [historyPreviewRev1, historyPreviewRev2];
       if (selector === '#revision-history [data-skill-package-download]') return [historyDownloadRev1];
       return [];
     },
@@ -1083,7 +1139,16 @@ function mountInSandbox({ hasSubtle, fetchImpl }) {
     createElement(tag) {
       const node = makeElement(tag);
       if (tag === 'a') {
-        node.click = () => createdDownloads.push({ href: node.href, download: node.download });
+        node.click = () => {
+          const entry = { href: node.href, download: node.download };
+          createdDownloads.push(entry);
+          for (let i = downloadWaiters.length - 1; i >= 0; i -= 1) {
+            if (createdDownloads.length >= downloadWaiters[i].expectedCount) {
+              const waiter = downloadWaiters.splice(i, 1)[0];
+              waiter.resolve(entry);
+            }
+          }
+        };
       }
       return node;
     },
@@ -1119,12 +1184,42 @@ function mountInSandbox({ hasSubtle, fetchImpl }) {
   vm.runInNewContext(source, sandbox, { filename: 'skill-package.js' });
   for (const fn of docListeners.get('DOMContentLoaded') || []) fn();
 
-  return { root, detailLink, historyPreviewRev1, historyDownloadRev1, feedback, createdDownloads, sandbox };
+  return {
+    root,
+    body,
+    detailLink,
+    retryButton,
+    historyPreviewRev1,
+    historyPreviewRev2,
+    historyDownloadRev1,
+    feedback,
+    createdDownloads,
+    waitForDownload,
+    sandbox,
+  };
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for: ${label}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
 }
 
 async function main() {
-  const validBytes = Buffer.from('PK\x03\x04verified-zip-r1');
-  const validDigest = crypto.createHash('sha256').update(validBytes).digest('hex');
+  const validBytesRev1 = Buffer.from('PK\x03\x04verified-zip-r1');
+  const validDigestRev1 = crypto.createHash('sha256').update(validBytesRev1).digest('hex');
+  const validBytesRev2 = Buffer.from('PK\x03\x04verified-zip-r2-longer');
+  const validDigestRev2 = crypto.createHash('sha256').update(validBytesRev2).digest('hex');
   const rev1Manifest = {
     packaged: true,
     scope_id: 'sc_1',
@@ -1132,59 +1227,140 @@ async function main() {
     revision: 1,
     name: 'release-check',
     package: {
-      archive_size: validBytes.length,
-      archive_digest: validDigest,
+      archive_size: validBytesRev1.length,
+      archive_digest: validDigestRev1,
       tree_digest: 'a'.repeat(64),
       file_count: 1,
       uncompressed_size: 12,
     },
     files: [{ path: 'SKILL.md', size: 12, executable: false, media_type: 'text/markdown', digest: 'a'.repeat(64) }],
   };
+  const rev2Manifest = {
+    packaged: true,
+    scope_id: 'sc_1',
+    artifact_id: 'sk_1',
+    revision: 2,
+    name: 'release-check',
+    package: {
+      archive_size: validBytesRev2.length,
+      archive_digest: validDigestRev2,
+      tree_digest: 'b'.repeat(64),
+      file_count: 2,
+      uncompressed_size: 32,
+    },
+    files: [
+      { path: 'SKILL.md', size: 12, executable: false, media_type: 'text/markdown', digest: 'a'.repeat(64) },
+      { path: 'scripts/check.sh', size: 20, executable: true, media_type: 'application/x-sh', digest: 'b'.repeat(64) },
+    ],
+  };
 
-  // 1. Non-loopback HTTP (crypto.subtle unavailable): both Download ZIP links keep native navigation intact
+  // 1. Non-loopback HTTP (crypto.subtle unavailable):
+  //    Server-verified ZIP fallback stays under the same preventDefault, error, and cancellation handling.
   const insecureFetches = [];
+  let insecureDownloadMode = 'ok_zip';
+  let heldRev1Download = null;
+  let heldRev1Signal = null;
   const insecure = mountInSandbox({
     hasSubtle: false,
-    fetchImpl: async url => {
+    fetchImpl: async (url, opts = {}) => {
       insecureFetches.push(url);
       if (url.includes('/manifest')) {
-        return { ok: true, status: 200, json: async () => rev1Manifest };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => (url.includes('revision=2') ? rev2Manifest : rev1Manifest),
+        };
       }
-      throw new Error('Download fetch must not intercept native link when crypto.subtle is unavailable');
+      assert.ok(!url.includes('format=json'), 'Non-WebCrypto fallback must fetch server-verified ZIP, not JSON');
+      if (insecureDownloadMode === '503_overloaded') {
+        return {
+          ok: false,
+          status: 503,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => ({ error: { code: 'server_overloaded', kind: 'transfer' } }),
+        };
+      }
+      if (insecureDownloadMode === 'truncated_zip') {
+        const truncated = validBytesRev1.subarray(0, validBytesRev1.length - 3);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/zip' }),
+          arrayBuffer: async () => truncated.buffer.slice(truncated.byteOffset, truncated.byteOffset + truncated.byteLength),
+        };
+      }
+      if (insecureDownloadMode === 'hold_rev1') {
+        heldRev1Signal = opts.signal;
+        heldRev1Download = deferred();
+        return heldRev1Download.promise;
+      }
+      const payloadBytes = url.includes('revision=2') ? validBytesRev2 : validBytesRev1;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/zip' }),
+        arrayBuffer: async () =>
+          payloadBytes.buffer.slice(payloadBytes.byteOffset, payloadBytes.byteOffset + payloadBytes.byteLength),
+      };
     },
   });
   assert.equal(insecure.sandbox.PowerContextSkillPackage.hasWebCryptoDigest(), false);
 
-  const detailClickRev2 = insecure.detailLink.dispatchClick();
-  assert.equal(detailClickRev2.defaultPrevented, false, 'Detail link must not preventDefault without crypto.subtle');
-  assert.equal(
-    insecure.detailLink.getAttribute('href'),
-    '/dashboard/skill-package/download?scope=sc_1&artifact=sk_1&revision=2&lang=en'
-  );
-  assert.equal(insecureFetches.length, 0);
-
-  const historyClickRev1 = insecure.historyDownloadRev1.dispatchClick();
-  assert.equal(historyClickRev1.defaultPrevented, false, 'History link must not preventDefault without crypto.subtle');
-  assert.equal(
-    insecure.historyDownloadRev1.getAttribute('href'),
-    '/dashboard/skill-package/download?scope=sc_1&artifact=sk_1&revision=1&lang=en'
-  );
-  assert.equal(insecureFetches.length, 0);
-
-  // Preview rev 1 still works over HTTP and updates the detail Download ZIP href to exact rev 1
+  // 1a. Preview rev 1 over HTTP, then simulate 503 server_overloaded on download:
+  //     must preventDefault (no full-page navigation), keep body and Reload intact, and report Transfer failed.
   insecure.historyPreviewRev1.dispatchClick();
-  await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(insecureFetches.length, 1);
-  assert.ok(insecureFetches[0].includes('/manifest'));
-  const detailClickRev1 = insecure.detailLink.dispatchClick();
-  assert.equal(detailClickRev1.defaultPrevented, false);
-  assert.equal(
-    insecure.detailLink.getAttribute('href'),
-    '/dashboard/skill-package/download?scope=sc_1&artifact=sk_1&revision=1&lang=en'
-  );
-  assert.equal(insecure.feedback.textContent, '');
+  await waitFor(() => insecure.root.dataset.packageState === 'packaged' && insecure.root.dataset.revision === '1', 'rev1 packaged');
+  assert.equal(insecure.body.children.length, 2);
 
-  // 2. Secure context (crypto.subtle available): both Download ZIP links intercept and trigger verified blob save
+  insecureDownloadMode = '503_overloaded';
+  const overloadClick = insecure.detailLink.dispatchClick();
+  assert.equal(overloadClick.defaultPrevented, true, 'Detail download link must preventDefault on HTTP');
+  await waitFor(() => insecure.feedback.textContent === 'Transfer failed', '503 feedback on HTTP');
+  assert.equal(insecure.createdDownloads.length, 0);
+  assert.equal(insecure.body.children.length, 2, '503 download error must keep rendered package files on page');
+  assert.equal(insecure.retryButton.hidden, false, '503 download error must keep Reload control visible');
+  assert.equal(insecure.feedback.getAttribute('role'), 'alert');
+
+  // 1b. Truncated ZIP over HTTP must fail integrity check and never save a file.
+  insecureDownloadMode = 'truncated_zip';
+  const truncClick = insecure.detailLink.dispatchClick();
+  assert.equal(truncClick.defaultPrevented, true);
+  await waitFor(() => insecure.feedback.textContent === 'Integrity failed', 'truncated ZIP integrity failure');
+  assert.equal(insecure.createdDownloads.length, 0);
+
+  // 1c. Cancellation on HTTP: hold rev 1 response, preview rev 2, release rev 1 after rev 2 loads -> MUST NOT save -r1.zip
+  insecureDownloadMode = 'hold_rev1';
+  const heldHistoryClick = insecure.historyDownloadRev1.dispatchClick();
+  assert.equal(heldHistoryClick.defaultPrevented, true, 'History download link must preventDefault on HTTP');
+  await waitFor(() => heldRev1Download !== null, 'held rev1 download started');
+
+  insecure.historyPreviewRev2.dispatchClick();
+  assert.equal(heldRev1Signal.aborted, true, 'Previewing rev 2 must abort in-flight HTTP download of rev 1');
+  await waitFor(() => insecure.root.dataset.packageState === 'packaged' && insecure.root.dataset.revision === '2', 'rev2 packaged');
+
+  // Release the held rev 1 response after rev 2 manifest has loaded
+  heldRev1Download.resolve({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/zip' }),
+    arrayBuffer: async () =>
+      validBytesRev1.buffer.slice(validBytesRev1.byteOffset, validBytesRev1.byteOffset + validBytesRev1.byteLength),
+  });
+  // Flush microtasks and verify rev 1 never saves
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(insecure.createdDownloads.length, 0, 'Superseded rev 1 response must NOT save -r1.zip on HTTP');
+  assert.equal(insecure.root.dataset.revision, '2');
+
+  // 1d. Valid server-verified ZIP download on HTTP succeeds deterministically via waitForDownload
+  insecureDownloadMode = 'ok_zip';
+  const okHttpClick = insecure.detailLink.dispatchClick();
+  assert.equal(okHttpClick.defaultPrevented, true);
+  const httpDownload = await insecure.waitForDownload(1);
+  assert.equal(httpDownload.download, 'release-check-r2.zip');
+  assert.equal(insecure.createdDownloads.length, 1);
+
+  // 2. Secure context (crypto.subtle available): intercepts and triggers Web Crypto verified blob save
   const secureFetches = [];
   const secure = mountInSandbox({
     hasSubtle: true,
@@ -1203,7 +1379,7 @@ async function main() {
           revision: 1,
           filename: 'release-check-r1.zip',
           package: rev1Manifest.package,
-          archive_base64: validBytes.toString('base64'),
+          archive_base64: validBytesRev1.toString('base64'),
         }),
       };
     },
@@ -1212,9 +1388,9 @@ async function main() {
 
   const secureHistoryClick = secure.historyDownloadRev1.dispatchClick();
   assert.equal(secureHistoryClick.defaultPrevented, true);
-  await new Promise(resolve => setTimeout(resolve, 30));
+  const secureDownload = await secure.waitForDownload(1);
   assert.equal(secure.createdDownloads.length, 1);
-  assert.equal(secure.createdDownloads[0].download, 'release-check-r1.zip');
+  assert.equal(secureDownload.download, 'release-check-r1.zip');
   assert.ok(secureFetches.some(url => url.includes('format=json')));
 }
 
@@ -1252,6 +1428,7 @@ function makeElement(tag, initialAttrs = {}, initialDataset = {}) {
     tagName: tag.toUpperCase(),
     dataset: { ...initialDataset },
     hidden: false,
+    disabled: false,
     isConnected: true,
     textContent: '',
     className: '',
@@ -1358,11 +1535,15 @@ function createHarness(fetchImpl) {
     },
   };
 
+  const navigations = [];
   const loc = {
     href: 'http://127.0.0.1:8000/dashboard/skill?scope=sc_1&artifact=sk_1&revision=1',
     pathname: '/dashboard/skill',
     search: '?scope=sc_1&artifact=sk_1&revision=1',
     hash: '',
+    reload() { navigations.push({ type: 'reload', url: loc.href }); },
+    replace(url) { navigations.push({ type: 'replace', url }); },
+    assign(url) { navigations.push({ type: 'assign', url }); },
   };
 
   const sandbox = {
@@ -1409,13 +1590,20 @@ function createHarness(fetchImpl) {
     historyDownloadRev1,
     historyDownloadRev2,
     loc,
+    navigations,
     dispatchDoc,
     dispatchWin,
   };
 }
 
-async function flush() {
-  await new Promise(resolve => setTimeout(resolve, 25));
+async function waitFor(predicate, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for: ${label}`);
+    }
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
 }
 
 async function main() {
@@ -1447,6 +1635,125 @@ async function main() {
     ],
   };
 
+  // Case A1: Back/Forward history restoration returns HTTP 503 for another Scope while old workspace stays connected.
+  // Controls MUST stay suspended, downloads stay hidden, Preview stays disabled, and Reload retries destination page.
+  const fetches503 = [];
+  const h503 = createHarness(async url => {
+    fetches503.push(url);
+    if (url.includes('/manifest')) {
+      return { ok: true, status: 200, json: async () => rev1Payload };
+    }
+    throw new Error('Unexpected URL: ' + url);
+  });
+  h503.historyPreviewRev1.dispatchClick();
+  await waitFor(() => h503.root.dataset.packageState === 'packaged', 'h503 rev1 packaged');
+  assert.equal(h503.body.children.length, 2);
+  assert.equal(h503.historyPreviewRev1.disabled, false);
+
+  const fetchesBeforeBack503 = fetches503.length;
+  const back503Xhr = { status: 503 };
+  // Browser URL already moved to destination Scope 2 page when HTMX runs historyCacheMiss
+  h503.loc.pathname = '/dashboard/skill';
+  h503.loc.search = '?scope=sc_2&artifact=sk_2&revision=1';
+  h503.loc.href = 'http://127.0.0.1:8000/dashboard/skill?scope=sc_2&artifact=sk_2&revision=1';
+  h503.dispatchDoc('htmx:historyCacheMiss', {
+    path: '/dashboard/skill?scope=sc_2&artifact=sk_2&revision=1',
+    xhr: back503Xhr,
+  });
+  assert.equal(h503.body.children.length, 0);
+  assert.equal(h503.detailLink.hidden, true);
+  assert.equal(h503.historyDownloadRev1.hidden, true);
+  assert.equal(h503.historyDownloadRev2.hidden, true);
+  assert.equal(h503.historyPreviewRev1.disabled, true);
+
+  h503.dispatchDoc('htmx:historyCacheMissLoadError', {
+    path: '/dashboard/skill?scope=sc_2&artifact=sk_2&revision=1',
+    xhr: back503Xhr,
+  });
+  assert.equal(h503.root.dataset.packageState, 'error');
+  assert.equal(h503.body.children.length, 0);
+  assert.equal(h503.detailLink.hidden, true);
+  assert.equal(h503.historyDownloadRev1.hidden, true, '503 history restore failure must keep history downloads hidden');
+  assert.equal(h503.historyDownloadRev2.hidden, true);
+  assert.equal(h503.historyPreviewRev1.disabled, true, '503 history restore failure must keep Preview disabled');
+  assert.match(h503.feedback.textContent, /Transfer failed/);
+  assert.equal(h503.retryButton.hidden, false);
+
+  // Attempting to click Preview or Download after failed history restore MUST NOT fetch or restore old Scope's package
+  h503.historyPreviewRev1.dispatchClick();
+  const dlClickAfter503 = h503.detailLink.dispatchClick();
+  assert.equal(dlClickAfter503.defaultPrevented, true);
+  const histDlClickAfter503 = h503.historyDownloadRev1.dispatchClick();
+  assert.equal(histDlClickAfter503.defaultPrevented, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetches503.length, fetchesBeforeBack503, 'Suspended controls must not reload old Scope package');
+  assert.equal(h503.body.children.length, 0);
+  assert.equal(h503.detailLink.hidden, true);
+  assert.equal(h503.historyDownloadRev1.hidden, true);
+
+  // Clicking Reload MUST retry the destination page (location.reload) rather than fetching old manifest
+  h503.retryButton.dispatchClick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fetches503.length, fetchesBeforeBack503, 'Reload after history failure must not fetch old manifest');
+  assert.equal(h503.navigations.length, 1);
+  assert.equal(h503.navigations[0].type, 'reload');
+  assert.equal(h503.navigations[0].url, 'http://127.0.0.1:8000/dashboard/skill?scope=sc_2&artifact=sk_2&revision=1');
+
+  // Case A2: Failed history restore with a distinct non-Skill destination path -> Reload navigates to destination path
+  const backHome503Xhr = { status: 503 };
+  h503.dispatchDoc('htmx:historyCacheMiss', {
+    path: '/dashboard/home?scope=sc_2',
+    xhr: backHome503Xhr,
+  });
+  h503.dispatchDoc('htmx:historyCacheMissLoadError', {
+    path: '/dashboard/home?scope=sc_2',
+    xhr: backHome503Xhr,
+  });
+  h503.retryButton.dispatchClick();
+  assert.equal(h503.navigations.length, 2);
+  assert.equal(h503.navigations[1].type, 'replace');
+  assert.equal(h503.navigations[1].url, 'http://127.0.0.1:8000/dashboard/home?scope=sc_2');
+
+  // Case A3: HTMX Back navigation (historyCacheSize: 0 -> historyCacheMiss -> 401 historyCacheMissLoadError)
+  const fetches401 = [];
+  const h401 = createHarness(async url => {
+    fetches401.push(url);
+    return { ok: true, status: 200, json: async () => rev1Payload };
+  });
+  h401.historyPreviewRev1.dispatchClick();
+  await waitFor(() => h401.root.dataset.packageState === 'packaged', 'h401 rev1 packaged');
+  const fetchesBefore401 = fetches401.length;
+
+  const backXhr = { status: 401 };
+  h401.dispatchDoc('htmx:historyCacheMiss', {
+    path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
+    xhr: backXhr,
+  });
+  assert.equal(h401.body.children.length, 0, 'historyCacheMiss must clear previous files immediately');
+  assert.equal(h401.detailLink.hidden, true, 'historyCacheMiss must hide card download link');
+  assert.equal(h401.historyDownloadRev1.hidden, true, 'historyCacheMiss must hide history download links');
+  assert.equal(h401.historyDownloadRev2.hidden, true);
+  assert.equal(h401.historyPreviewRev1.disabled, true);
+
+  h401.dispatchDoc('htmx:historyCacheMissLoadError', {
+    path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
+    xhr: backXhr,
+  });
+  assert.equal(h401.root.dataset.packageState, 'error');
+  assert.equal(h401.root.dataset.revision, '2');
+  assert.equal(h401.body.children.length, 0);
+  assert.equal(h401.detailLink.hidden, true);
+  assert.equal(h401.historyDownloadRev1.hidden, true);
+  assert.equal(h401.historyDownloadRev2.hidden, true);
+  assert.equal(h401.historyPreviewRev1.disabled, true);
+  assert.match(h401.feedback.textContent, /Sign in is required/);
+  assert.equal(h401.retryButton.hidden, false);
+  h401.retryButton.dispatchClick();
+  assert.equal(fetches401.length, fetchesBefore401);
+  assert.equal(h401.navigations.length, 1);
+  assert.equal(h401.navigations[0].url, 'http://127.0.0.1:8000/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2');
+
+  // Cases B-E: bfcache pageshow, cached htmx:historyRestore, non-HTMX popstate, Reload, and 401 on Download ZIP
   let authenticated = true;
   const h = createHarness(async url => {
     if (!authenticated) {
@@ -1465,8 +1772,7 @@ async function main() {
 
   // Switch to revision 1 while authenticated -> manifest & download controls visible
   h.historyPreviewRev1.dispatchClick();
-  await flush();
-  assert.equal(h.root.dataset.packageState, 'packaged');
+  await waitFor(() => h.root.dataset.packageState === 'packaged', 'rev1 packaged');
   assert.equal(h.body.children.length, 2);
   assert.equal(h.detailLink.hidden, false);
   assert.equal(h.historyDownloadRev1.hidden, false);
@@ -1476,51 +1782,14 @@ async function main() {
   h.loc.hash = '#revision-history';
   h.loc.href = 'http://127.0.0.1:8000/dashboard/skill?scope=sc_1&artifact=sk_1&revision=1#revision-history';
   h.dispatchWin('popstate', { state: null });
-  await flush();
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(h.root.dataset.packageState, 'packaged');
   assert.equal(h.body.children.length, 2);
-
-  // Now expire the session (401)
-  authenticated = false;
-
-  // Case A: HTMX Back navigation (historyCacheSize: 0 -> historyCacheMiss -> 401 historyCacheMissLoadError)
-  const backXhr = { status: 401 };
-  h.dispatchDoc('htmx:historyCacheMiss', {
-    path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
-    xhr: backXhr,
-  });
-  assert.equal(h.body.children.length, 0, 'historyCacheMiss must clear previous files immediately');
-  assert.equal(h.detailLink.hidden, true, 'historyCacheMiss must hide card download link');
-  assert.equal(h.historyDownloadRev1.hidden, true, 'historyCacheMiss must hide history download links');
-  assert.equal(h.historyDownloadRev2.hidden, true);
-
-  h.dispatchDoc('htmx:historyCacheMissLoadError', {
-    path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
-    xhr: backXhr,
-  });
-  assert.equal(h.root.dataset.packageState, 'error');
-  assert.equal(h.root.dataset.revision, '2');
-  assert.equal(h.body.children.length, 0);
-  assert.equal(h.detailLink.hidden, true);
-  assert.equal(h.historyDownloadRev1.hidden, true);
-  assert.equal(h.historyDownloadRev2.hidden, true);
-  assert.match(h.feedback.textContent, /Sign in is required/);
-  assert.equal(h.retryButton.hidden, false);
-
-  // Re-authenticate and reload rev 1 so we can test bfcache pageshow, cached htmx:historyRestore, and popstate
-  authenticated = true;
-  h.historyPreviewRev1.dispatchClick();
-  await flush();
-  assert.equal(h.root.dataset.packageState, 'packaged');
-  assert.equal(h.body.children.length, 2);
-  assert.equal(h.detailLink.hidden, false);
-  assert.equal(h.historyDownloadRev1.hidden, false);
 
   // Case B: bfcache pageshow (persisted: true) after 401
   authenticated = false;
   h.dispatchWin('pageshow', { persisted: true });
-  await flush();
-  assert.equal(h.root.dataset.packageState, 'error');
+  await waitFor(() => h.root.dataset.packageState === 'error', 'pageshow 401');
   assert.equal(h.body.children.length, 0);
   assert.equal(h.detailLink.hidden, true);
   assert.equal(h.historyDownloadRev1.hidden, true);
@@ -1529,15 +1798,14 @@ async function main() {
   // Re-authenticate -> load rev 1 -> expire -> Case C: cached htmx:historyRestore (!cacheMiss)
   authenticated = true;
   h.historyPreviewRev1.dispatchClick();
-  await flush();
+  await waitFor(() => h.root.dataset.packageState === 'packaged', 'rev1 before Case C');
   assert.equal(h.body.children.length, 2);
   authenticated = false;
   h.dispatchDoc('htmx:historyRestore', {
     path: '/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2',
     cacheMiss: false,
   });
-  await flush();
-  assert.equal(h.root.dataset.packageState, 'error');
+  await waitFor(() => h.root.dataset.packageState === 'error', 'cached historyRestore 401');
   assert.equal(h.body.children.length, 0);
   assert.equal(h.detailLink.hidden, true);
   assert.equal(h.historyDownloadRev1.hidden, true);
@@ -1546,15 +1814,14 @@ async function main() {
   // Re-authenticate -> load rev 1 -> expire -> Case D: non-HTMX popstate Back
   authenticated = true;
   h.historyPreviewRev1.dispatchClick();
-  await flush();
+  await waitFor(() => h.root.dataset.packageState === 'packaged', 'rev1 before Case D');
   assert.equal(h.body.children.length, 2);
   authenticated = false;
   h.loc.search = '?scope=sc_1&artifact=sk_1&revision=2';
   h.loc.hash = '';
   h.loc.href = 'http://127.0.0.1:8000/dashboard/skill?scope=sc_1&artifact=sk_1&revision=2';
   h.dispatchWin('popstate', { state: null });
-  await flush();
-  assert.equal(h.root.dataset.packageState, 'error');
+  await waitFor(() => h.root.dataset.packageState === 'error', 'popstate 401');
   assert.equal(h.body.children.length, 0);
   assert.equal(h.detailLink.hidden, true);
   assert.equal(h.historyDownloadRev1.hidden, true);
@@ -1563,8 +1830,7 @@ async function main() {
   // Re-authenticate -> clicking Reload restores manifest and re-shows ALL download controls
   authenticated = true;
   h.retryButton.dispatchClick();
-  await flush();
-  assert.equal(h.root.dataset.packageState, 'packaged');
+  await waitFor(() => h.root.dataset.packageState === 'packaged', 'reload after re-auth');
   assert.equal(h.body.children.length, 2);
   assert.equal(h.detailLink.hidden, false);
   assert.equal(h.historyDownloadRev1.hidden, false);
@@ -1573,8 +1839,7 @@ async function main() {
   // Case E: Clicking Download ZIP after session expiry (401) clears rendered manifest & hides all download controls
   authenticated = false;
   h.detailLink.dispatchClick();
-  await flush();
-  assert.equal(h.root.dataset.packageState, 'error');
+  await waitFor(() => h.root.dataset.packageState === 'error', 'download 401');
   assert.equal(h.body.children.length, 0);
   assert.equal(h.detailLink.hidden, true);
   assert.equal(h.historyDownloadRev1.hidden, true);
