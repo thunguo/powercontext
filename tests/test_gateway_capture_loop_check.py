@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import urllib.request
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +28,17 @@ import pytest
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 from openai._models import FinalRequestOptions
-from pydantic import SecretStr
+from pydantic import AnyHttpUrl, SecretStr, TypeAdapter
 from pydantic_ai.providers.azure import AzureProvider
 from pydantic_ai.providers.deepseek import DeepSeekProvider
+from pydantic_ai.providers.github_copilot import GitHubCopilotProvider
 from pydantic_ai.providers.ollama import OllamaProvider
 from typer.testing import CliRunner, Result
 
 import powercontext.cli.config as config_cli
+from powercontext.builtin.inference.privacy import InferenceProtectionConfig
+from powercontext.builtin.inference.protected_transport import ProtectedAsyncTransport
+from powercontext.builtin.runtime.composition import _provider_factory
 from powercontext.cli.app import create_cli
 from powercontext.server.gateway_loop_check import (
     CheckStatus,
@@ -74,7 +80,12 @@ def _clean_ambient_provider_and_proxy_env(monkeypatch: pytest.MonkeyPatch) -> No
                 "VLLM_BASE_URL",
                 "MOONSHOTAI_BASE_URL",
                 "SAMBANOVA_BASE_URL",
+                "GITHUB_COPILOT_BASE_URL",
+                "COPILOT_API_URL",
                 "GITHUB_COPILOT_API_BASE",
+                "GITHUB_COPILOT_API_KEY",
+                "GITHUB_COPILOT_API_TOKEN",
+                "COPILOT_GITHUB_TOKEN",
                 "SYSTEM_ONE_BASE_URL",
                 "REQUEST_METHOD",
             }
@@ -1474,3 +1485,310 @@ def test_multi_provider_endpoint_precedence_matches_real_providers(
     )
     assert bad_ipv4.status is CheckStatus.INVALID_CONFIGURATION
     assert bad_ipv4.reason == "invalid_generation_base_url"
+
+
+def test_malformed_sqlite_database_url_reports_invalid_configuration_without_echoing_input(tmp_path: Path) -> None:
+    # Default SQLite with a plain filesystem path instead of a SQLAlchemy URL must return
+    # invalid_configuration (exit 2) in both text and --json modes without echoing the input.
+    malformed_db = "/var/lib/pc/core.db"
+    env_file = tmp_path / "malformed_sqlite.env"
+    _write_env(
+        env_file,
+        [
+            f"POWERCONTEXT_SERVER_DATABASE_URL={malformed_db}",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL=openai-chat:gpt-4.1-mini",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL=http://127.0.0.1:8787/gateway/v1",
+        ],
+    )
+
+    text_res, json_res, payload = _invoke_pair([
+        "--env-file",
+        str(env_file),
+        "--gateway-url",
+        "http://127.0.0.1:8787/gateway/v1",
+        "--gateway-capture",
+        "on",
+    ])
+    assert text_res.exit_code == 2
+    assert json_res.exit_code == 2
+    assert payload["status"] == "invalid_configuration"
+    assert payload["reason"] == "core_configuration_error"
+    assert payload["route_assessment"] == "unknown"
+    assert malformed_db not in text_res.output
+    assert malformed_db not in json_res.output
+
+    # Secret-bearing malformed SQLite URL is also never echoed in text or JSON output.
+    bad_credential_env_file = tmp_path / "malformed_sqlite_secret.env"
+    _write_env(
+        bad_credential_env_file,
+        [
+            "POWERCONTEXT_SERVER_DATABASE_KIND=sqlite",
+            "POWERCONTEXT_SERVER_DATABASE_URL=sqlite+aiosqlite://user:sqlite-secret-999@bad:notaport/core.db",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL=openai-chat:gpt-4.1-mini",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL=http://127.0.0.1:8787/gateway/v1",
+        ],
+    )
+    text_res, json_res, payload = _invoke_pair([
+        "--env-file",
+        str(bad_credential_env_file),
+        "--gateway-url",
+        "http://127.0.0.1:8787/gateway/v1",
+        "--gateway-capture",
+        "on",
+    ])
+    assert text_res.exit_code == 2
+    assert payload["status"] == "invalid_configuration"
+    assert payload["reason"] == "core_configuration_error"
+    assert "sqlite-secret-999" not in text_res.output
+    assert "sqlite-secret-999" not in json_res.output
+
+
+def test_github_copilot_endpoint_override_precedence_matches_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway_url = "http://127.0.0.1:8787/gateway/v1"
+    direct_url = "https://copilot.enterprise.example/api"
+
+    # 1. GITHUB_COPILOT_BASE_URL takes highest precedence over COPILOT_API_URL and GITHUB_COPILOT_API_BASE.
+    copilot_gw_env = tmp_path / "copilot_gw.env"
+    _write_env(
+        copilot_gw_env,
+        [
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL=github-copilot:gpt-4.1",
+            f"GITHUB_COPILOT_BASE_URL={gateway_url}",
+            f"COPILOT_API_URL={direct_url}",
+            "GITHUB_COPILOT_API_BASE=https://legacy.example/api",
+        ],
+    )
+    text_res, _, payload = _invoke_pair([
+        "--env-file",
+        str(copilot_gw_env),
+        "--gateway-url",
+        gateway_url,
+        "--gateway-capture",
+        "on",
+    ])
+    assert text_res.exit_code == 1
+    assert payload["status"] == "potential_feedback_loop"
+    assert payload["core"]["generation_base_url"] == gateway_url
+    assert payload["core"]["generation_request_endpoint"] == f"{gateway_url}/chat/completions"
+    assert payload["core"]["endpoint_source"] == "GITHUB_COPILOT_BASE_URL"
+
+    # Cross-check exact precedence against real pydantic_ai GitHubCopilotProvider.
+    monkeypatch.setenv("GITHUB_COPILOT_API_KEY", "test-key")
+    monkeypatch.setenv("GITHUB_COPILOT_BASE_URL", gateway_url)
+    monkeypatch.setenv("COPILOT_API_URL", direct_url)
+    monkeypatch.setenv("GITHUB_COPILOT_API_BASE", "https://legacy.example/api")
+    assert GitHubCopilotProvider().base_url.rstrip("/") == gateway_url
+
+    # 2. GITHUB_COPILOT_BASE_URL pointing direct allows --verified-direct-route even if lower-precedence vars
+    # point at the Gateway.
+    copilot_direct_top = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "github-copilot:gpt-4.1",
+            "GITHUB_COPILOT_BASE_URL": direct_url,
+            "COPILOT_API_URL": gateway_url,
+            "GITHUB_COPILOT_API_BASE": gateway_url,
+        },
+        gateway_url=gateway_url,
+        gateway_capture="on",
+        verified_direct_route=True,
+    )
+    assert copilot_direct_top.status is CheckStatus.RULED_OUT
+    assert copilot_direct_top.reason == "verified_direct_route"
+    assert copilot_direct_top.core.generation_base_url == direct_url
+    assert copilot_direct_top.core.endpoint_source == "GITHUB_COPILOT_BASE_URL"
+
+    # 3. COPILOT_API_URL takes precedence over GITHUB_COPILOT_API_BASE when GITHUB_COPILOT_BASE_URL is unset/empty.
+    monkeypatch.setenv("GITHUB_COPILOT_BASE_URL", "")
+    monkeypatch.setenv("COPILOT_API_URL", gateway_url)
+    monkeypatch.setenv("GITHUB_COPILOT_API_BASE", direct_url)
+    assert GitHubCopilotProvider().base_url.rstrip("/") == gateway_url
+
+    copilot_mid_gw = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "github-copilot:gpt-4.1",
+            "GITHUB_COPILOT_BASE_URL": "",
+            "COPILOT_API_URL": gateway_url,
+            "GITHUB_COPILOT_API_BASE": direct_url,
+        },
+        gateway_url=gateway_url,
+        gateway_capture="on",
+    )
+    assert copilot_mid_gw.status is CheckStatus.POTENTIAL_FEEDBACK_LOOP
+    assert copilot_mid_gw.core.generation_base_url == gateway_url
+    assert copilot_mid_gw.core.endpoint_source == "COPILOT_API_URL"
+
+    copilot_mid_direct = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "github-copilot:gpt-4.1",
+            "COPILOT_API_URL": direct_url,
+            "GITHUB_COPILOT_API_BASE": gateway_url,
+        },
+        gateway_url=gateway_url,
+        gateway_capture="on",
+        verified_direct_route=True,
+    )
+    assert copilot_mid_direct.status is CheckStatus.RULED_OUT
+    assert copilot_mid_direct.reason == "verified_direct_route"
+    assert copilot_mid_direct.core.endpoint_source == "COPILOT_API_URL"
+
+    # 4. Inherited COPILOT_API_URL from process env is captured in --env-file mode when absent from the file.
+    copilot_file_only_model = tmp_path / "copilot_model_only.env"
+    _write_env(
+        copilot_file_only_model,
+        ["POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL=github-copilot:gpt-4.1"],
+    )
+    monkeypatch.delenv("GITHUB_COPILOT_BASE_URL", raising=False)
+    monkeypatch.setenv("COPILOT_API_URL", gateway_url)
+    monkeypatch.delenv("GITHUB_COPILOT_API_BASE", raising=False)
+    inherited_copilot = check_gateway_capture_loop(
+        env_file=copilot_file_only_model,
+        gateway_url=gateway_url,
+        gateway_capture="on",
+    )
+    assert inherited_copilot.status is CheckStatus.POTENTIAL_FEEDBACK_LOOP
+    assert inherited_copilot.core.endpoint_source == "COPILOT_API_URL"
+
+    # 5. GITHUB_COPILOT_API_BASE applies when both higher-precedence variables are unset, and default applies
+    # when all three are unset.
+    monkeypatch.delenv("COPILOT_API_URL", raising=False)
+    monkeypatch.setenv("GITHUB_COPILOT_API_BASE", gateway_url)
+    assert GitHubCopilotProvider().base_url.rstrip("/") == gateway_url
+
+    copilot_fallback = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "github-copilot:gpt-4.1",
+            "GITHUB_COPILOT_API_BASE": gateway_url,
+        },
+        gateway_url=gateway_url,
+        gateway_capture="on",
+    )
+    assert copilot_fallback.status is CheckStatus.POTENTIAL_FEEDBACK_LOOP
+    assert copilot_fallback.core.endpoint_source == "GITHUB_COPILOT_API_BASE"
+
+    monkeypatch.delenv("GITHUB_COPILOT_API_BASE", raising=False)
+    assert GitHubCopilotProvider().base_url.rstrip("/") == "https://api.githubcopilot.com"
+    copilot_default = check_gateway_capture_loop(
+        environment={"POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "github-copilot:gpt-4.1"},
+        gateway_url=gateway_url,
+        gateway_capture="on",
+        verified_direct_route=True,
+    )
+    assert copilot_default.status is CheckStatus.RULED_OUT
+    assert copilot_default.core.generation_base_url == "https://api.githubcopilot.com"
+    assert copilot_default.core.endpoint_source == "provider_default"
+
+
+def test_inference_protection_transport_ignores_environment_proxies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway_url = "http://127.0.0.1:8787/gateway/v1"
+    proxy_url = "http://proxyuser:protected-proxy-secret@127.0.0.1:9999"
+
+    # Cross-check Core's real _provider_factory: with protection enabled, httpx2 receives
+    # ProtectedAsyncTransport and ignores environment proxy variables.
+    monkeypatch.setenv("HTTP_PROXY", proxy_url)
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    monkeypatch.setenv("ALL_PROXY", proxy_url)
+    http_url_adapter = TypeAdapter(AnyHttpUrl)
+
+    async def _verify_protected_transport() -> None:
+        async with AsyncExitStack() as resources:
+            protected_factory = _provider_factory(
+                http_url_adapter.validate_python(gateway_url),
+                {},
+                workload="generation",
+                resources=resources,
+                protection=InferenceProtectionConfig(mode="enforcing"),
+            )
+            protected_provider = protected_factory("openai-chat")
+            protected_http = protected_provider.client._client
+            assert isinstance(protected_http._transport, ProtectedAsyncTransport)
+            assert protected_http._mounts == {}
+            assert (
+                protected_http._transport_for_url(httpx2.URL(f"{gateway_url}/chat/completions"))
+                is protected_http._transport
+            )
+
+    asyncio.run(_verify_protected_transport())
+
+    monkeypatch.delenv("HTTP_PROXY")
+    monkeypatch.delenv("HTTPS_PROXY")
+    monkeypatch.delenv("ALL_PROXY")
+
+    # 1. With protection active (shadow, advisory, or enforcing), a matching Gateway route with capture on,
+    # no internal marker, and an active proxy variable reports potential_feedback_loop (exit 1), not exit 3.
+    for mode in ("shadow", "advisory", "enforcing"):
+        env_file = tmp_path / f"protected_{mode}.env"
+        _write_env(
+            env_file,
+            [
+                "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL=openai-chat:local-fixture",
+                f"POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL={gateway_url}",
+                f'POWERCONTEXT_SERVER_INFERENCE_PROTECTION=\'{{"mode":"{mode}"}}\'',
+                f"HTTP_PROXY={proxy_url}",
+            ],
+        )
+        text_res, json_res, payload = _invoke_pair([
+            "--env-file",
+            str(env_file),
+            "--gateway-url",
+            gateway_url,
+            "--gateway-capture",
+            "on",
+        ])
+        assert text_res.exit_code == 1
+        assert payload["status"] == "potential_feedback_loop"
+        assert payload["reason"] == "gateway_capture_without_internal_turn_header"
+        assert payload["route_assessment"] == "matches_gateway"
+        assert payload["core"]["proxy_env_vars"] == []
+        assert "protected-proxy-secret" not in text_res.output
+        assert "protected-proxy-secret" not in json_res.output
+
+    # 2. Same setup with protection disabled still uses HTTPX's default env-proxy transport -> unresolved (exit 3).
+    disabled_result = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "openai-chat:local-fixture",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL": gateway_url,
+            "POWERCONTEXT_SERVER_INFERENCE_PROTECTION": '{"mode":"disabled"}',
+            "HTTP_PROXY": proxy_url,
+        },
+        gateway_url=gateway_url,
+        gateway_capture="on",
+    )
+    assert disabled_result.status is CheckStatus.INSUFFICIENT_INFORMATION
+    assert disabled_result.reason == "proxy_routing_unresolved"
+    assert disabled_result.core.proxy_env_vars == ("HTTP_PROXY",)
+
+    # 3. With protection active on Anthropic + HTTPS_PROXY, a verified direct route is not blocked by HTTPS_PROXY.
+    protected_direct = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "anthropic:claude-sonnet-4-5",
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL": "https://api.anthropic.com",
+            "POWERCONTEXT_SERVER_INFERENCE_PROTECTION": '{"mode":"enforcing"}',
+            "HTTPS_PROXY": proxy_url,
+        },
+        gateway_url=gateway_url,
+        gateway_capture="on",
+        verified_direct_route=True,
+    )
+    assert protected_direct.status is CheckStatus.RULED_OUT
+    assert protected_direct.reason == "verified_direct_route"
+    assert protected_direct.core.proxy_env_vars == ()
+
+    # 4. Protection enabled on an unsupported provider matches Core's rejection as invalid_configuration (exit 2).
+    unsupported_protected = check_gateway_capture_loop(
+        environment={
+            "POWERCONTEXT_SERVER_INFERENCE_GENERATION_MODEL": "azure:gpt-4.1-mini",
+            "AZURE_OPENAI_ENDPOINT": gateway_url,
+            "POWERCONTEXT_SERVER_INFERENCE_PROTECTION": '{"mode":"enforcing"}',
+            "HTTP_PROXY": proxy_url,
+        },
+        gateway_url=gateway_url,
+        gateway_capture="on",
+    )
+    assert unsupported_protected.status is CheckStatus.INVALID_CONFIGURATION
+    assert unsupported_protected.reason == "unsupported_protected_provider"

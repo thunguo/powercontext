@@ -32,6 +32,7 @@ import httpx2
 from pydantic import SecretStr, ValidationError
 from pydantic_ai.models import parse_model_id
 from pydantic_settings import SettingsError
+from sqlalchemy.exc import ArgumentError
 
 from powercontext.env_file import EnvironmentFileError
 from powercontext.server.configuration import ServerConfigurationError, server_settings_context
@@ -55,7 +56,7 @@ _RELEVANT_PROXY_SCHEMES = frozenset({"http", "https", "all", "no"})
 class _ProviderSpec:
     """Endpoint and SDK header resolution metadata matching Core and `pydantic_ai` providers."""
 
-    base_url_env: str | None = None
+    base_url_envs: tuple[str, ...] = ()
     default_base_url: str | None = None
     request_path: str | None = None
     custom_headers_env: str | None = None
@@ -64,13 +65,14 @@ class _ProviderSpec:
 
 def _openai_sdk_provider(
     *,
-    base_url_env: str | None = None,
+    base_url_env: str | tuple[str, ...] | None = None,
     default_base_url: str | None = None,
     request_path: str = "/chat/completions",
     supports_custom_endpoint_override: bool = False,
 ) -> _ProviderSpec:
+    base_url_envs = () if base_url_env is None else (base_url_env,) if isinstance(base_url_env, str) else base_url_env
     return _ProviderSpec(
-        base_url_env=base_url_env,
+        base_url_envs=base_url_envs,
         default_base_url=default_base_url,
         request_path=request_path,
         custom_headers_env="OPENAI_CUSTOM_HEADERS",
@@ -101,7 +103,7 @@ _PROVIDER_SPECS: dict[str, _ProviderSpec] = {
         supports_custom_endpoint_override=True,
     ),
     "anthropic": _ProviderSpec(
-        base_url_env="ANTHROPIC_BASE_URL",
+        base_url_envs=("ANTHROPIC_BASE_URL",),
         default_base_url=_ANTHROPIC_DEFAULT_BASE_URL,
         request_path="/v1/messages",
         custom_headers_env="ANTHROPIC_CUSTOM_HEADERS",
@@ -120,9 +122,10 @@ _PROVIDER_SPECS: dict[str, _ProviderSpec] = {
         base_url_env="SAMBANOVA_BASE_URL", default_base_url="https://api.sambanova.ai/v1"
     ),
     "github-copilot": _openai_sdk_provider(
-        base_url_env="GITHUB_COPILOT_API_BASE", default_base_url="https://api.githubcopilot.com"
+        base_url_env=("GITHUB_COPILOT_BASE_URL", "COPILOT_API_URL", "GITHUB_COPILOT_API_BASE"),
+        default_base_url="https://api.githubcopilot.com",
     ),
-    "system-one": _ProviderSpec(base_url_env="SYSTEM_ONE_BASE_URL"),
+    "system-one": _ProviderSpec(base_url_envs=("SYSTEM_ONE_BASE_URL",)),
     # Providers with fixed endpoints in Core or pydantic_ai (ignoring OPENAI_BASE_URL).
     "deepseek": _openai_sdk_provider(default_base_url="https://api.deepseek.com"),
     "qwen": _openai_sdk_provider(default_base_url="https://api.qwen.ai/compatible-mode/v1"),
@@ -146,7 +149,7 @@ _PROVIDER_SPECS: dict[str, _ProviderSpec] = {
 
 _RELEVANT_EXACT_ENV_VARS = frozenset(
     {"REQUEST_METHOD"}
-    | {spec.base_url_env for spec in _PROVIDER_SPECS.values() if spec.base_url_env is not None}
+    | {env_name for spec in _PROVIDER_SPECS.values() for env_name in spec.base_url_envs}
     | {spec.custom_headers_env for spec in _PROVIDER_SPECS.values() if spec.custom_headers_env is not None}
 )
 
@@ -561,11 +564,12 @@ def _resolve_generation_endpoint(
 
     raw_base_url: str | None = None
     source = "unknown"
-    if spec.base_url_env is not None:
-        env_base = effective_env.get(spec.base_url_env, "").strip()
+    for env_name in spec.base_url_envs:
+        env_base = effective_env.get(env_name, "").strip()
         if env_base:
             raw_base_url = env_base
-            source = spec.base_url_env
+            source = env_name
+            break
     if raw_base_url is None and spec.default_base_url is not None:
         raw_base_url = spec.default_base_url
         source = "provider_default"
@@ -782,11 +786,16 @@ def _load_core_route(
         ) as settings:
             inference = settings.inference
             effective_env: Mapping[str, str] = _snapshot_relevant_env(os.environ)
-    except ServerConfigurationError as error:
+    except (ServerConfigurationError, ArgumentError) as error:
+        summary = (
+            _sanitize_configuration_error(error)
+            if isinstance(error, ServerConfigurationError)
+            else "Invalid Core configuration (database.url: invalid database URL)"
+        )
         return _result(
             status=CheckStatus.INVALID_CONFIGURATION,
             reason="core_configuration_error",
-            summary=_sanitize_configuration_error(error),
+            summary=summary,
             route_assessment=RouteAssessment.UNKNOWN,
             core=empty_core,
             gateway=gateway_summary,
@@ -827,6 +836,7 @@ def _load_core_route(
     provider, _ = parse_model_id(inference.generation_model)
     spec = _PROVIDER_SPECS.get(provider or "")
     has_custom_override = inference.generation_base_url is not None or bool(inference.generation_headers)
+    protection_enabled = inference.protection.mode != "disabled"
     if has_custom_override and (spec is None or not spec.supports_custom_endpoint_override):
         return _result(
             status=CheckStatus.INVALID_CONFIGURATION,
@@ -847,6 +857,28 @@ def _load_core_route(
                 "Remove POWERCONTEXT_SERVER_INFERENCE_GENERATION_BASE_URL / "
                 "POWERCONTEXT_SERVER_INFERENCE_GENERATION_HEADERS or use a supported OpenAI- or "
                 "Anthropic-compatible generation model identifier.",
+            ),
+            limitations=(_LIMITATION_SCOPE_ONLY,),
+        )
+    if protection_enabled and (spec is None or not spec.supports_custom_endpoint_override):
+        return _result(
+            status=CheckStatus.INVALID_CONFIGURATION,
+            reason="unsupported_protected_provider",
+            summary=(
+                "Invalid Core configuration: inference protection requires an OpenAI- or "
+                "Anthropic-compatible model identifier (openai, openai-chat, openai-responses, or anthropic)."
+            ),
+            route_assessment=RouteAssessment.UNKNOWN,
+            core=CoreRouteSummary(
+                config_source=config_source,
+                generation_model=inference.generation_model,
+                endpoint_source="inference.generation_base_url" if inference.generation_base_url is not None else None,
+                turn_header=turn_header_status,
+            ),
+            gateway=gateway_summary,
+            operator_actions=(
+                "Disable inference protection or use a supported OpenAI- or Anthropic-compatible "
+                "generation model identifier.",
             ),
             limitations=(_LIMITATION_SCOPE_ONLY,),
         )
@@ -880,7 +912,12 @@ def _load_core_route(
             limitations=(_LIMITATION_SCOPE_ONLY,),
         )
 
-    proxy_vars = () if core_base is None else _detect_active_proxy_env_vars(effective_env, core_base)
+    # When inference protection is active, Core injects `ProtectedAsyncTransport` into
+    # `httpx2.AsyncClient(transport=...)`, so HTTPX disables environment proxy mounts.
+    uses_protected_transport = protection_enabled and spec is not None and spec.supports_custom_endpoint_override
+    proxy_vars = (
+        () if core_base is None or uses_protected_transport else _detect_active_proxy_env_vars(effective_env, core_base)
+    )
     core_summary = CoreRouteSummary(
         config_source=config_source,
         generation_model=inference.generation_model,
