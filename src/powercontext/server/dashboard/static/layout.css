@@ -296,7 +296,9 @@ limitations under the License.
 .memory-compare-markers { display: flex; flex-wrap: wrap; gap: .5rem; }
 .memory-compare-marker-chip { display: inline-flex; align-items: center; gap: .25rem; padding: .1rem .4rem; border: 1px solid var(--tblr-border-color); border-radius: .25rem; }
 .memory-compare-table { width: 100%; table-layout: fixed; border-collapse: collapse; }
-.memory-compare-table thead th.memory-compare-col-head { width: 50%; vertical-align: top; font-weight: 500; text-transform: none; letter-spacing: normal; white-space: normal; background: var(--tblr-bg-surface-secondary); border-bottom: 1px solid var(--tblr-border-color); }
+.memory-compare-col-gutter { width: 3.5rem; }
+.memory-compare-col-text { width: calc(50% - 3.5rem); }
+.memory-compare-table thead th.memory-compare-col-head { vertical-align: top; font-weight: 500; text-transform: none; letter-spacing: normal; white-space: normal; background: var(--tblr-bg-surface-secondary); border-bottom: 1px solid var(--tblr-border-color); }
 .memory-compare-table thead .memory-compare-col-head code,
 .memory-compare-artifact-id { text-transform: none; letter-spacing: normal; }
 .memory-compare-col-head + .memory-compare-col-head { border-left: 1px solid var(--tblr-border-color); }
