@@ -1084,7 +1084,12 @@ async def _render_bootstrap_rejection(
     ctx["request"] = notes_request
     ctx["link"] = links(notes_request, ctx)
     ctx["status"] = outcome.status
-    ctx["bootstrap_feedback"] = {"status": None, "conflict": outcome.conflict, "error": outcome.error}
+    ctx["bootstrap_feedback"] = {
+        "status": None,
+        "conflict": outcome.conflict,
+        "error": outcome.error,
+        "require_reload": outcome.require_reload,
+    }
     try:
         if not ctx["record_only"]:
             try:

@@ -1272,6 +1272,7 @@
   "bootstrap_error_tag_limit": "This memory has reached the deployment's tag limit. Remove an existing tag before adding bootstrap-context.",
   "bootstrap_error_read_failed": "Could not read this memory's current tags before saving. No tags were modified.",
   "bootstrap_error_readback_failed": "Tags were updated, but re-reading the saved tags failed. Reload to verify the current state.",
+  "bootstrap_error_write_uncertain": "The update request did not receive a confirmed response, so the tags may or may not have changed. Reload to verify the current tags before trying again.",
   "bootstrap_error_not_found": "This memory could not be found.",
   "bootstrap_error_invalid_request": "The startup selection request was invalid. Reload and try again.",
   "bootstrap_error_service_unavailable": "Could not update session startup selection right now. Try again later."

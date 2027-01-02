@@ -21,7 +21,6 @@ preconditions without creating new content revisions or enabling host opt-in set
 from __future__ import annotations
 
 import json
-import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -29,22 +28,18 @@ from urllib.parse import urlencode
 
 from fastapi import Request
 
+from powercontext.builtin.runtime.bootstrap_context import (
+    BOOTSTRAP_CONTEXT_TAG,
+    is_bootstrap_context_tag,
+    is_secret_memory_kind,
+)
 from powercontext.server.dashboard.api import DashboardAPI, ReadError, segment
 from powercontext.server.dashboard.navigation import positive_revision
 from powercontext.server.dashboard.revisions import _can_replace
 
-BOOTSTRAP_TAG = "bootstrap-context"
+BOOTSTRAP_TAG = BOOTSTRAP_CONTEXT_TAG
 BOOTSTRAP_ACTIONS = frozenset({"add", "remove"})
 MAX_BODY_BYTES = 32 * 1024
-_SECRET_MEMORY_KIND_MARKERS = (
-    "secret",
-    "credential",
-    "password",
-    "token",
-    "apikey",
-    "accesskey",
-    "privatekey",
-)
 _PRESERVED_QUERY_KEYS = (
     "period",
     "note_state",
@@ -69,17 +64,7 @@ def _valid_cursor_history(raw: str) -> bool:
     return isinstance(parsed, list) and all(item is None or isinstance(item, str) for item in parsed)
 
 
-def _tag_key(tag: str) -> str:
-    return unicodedata.normalize("NFC", tag).casefold()
-
-
-def is_bootstrap_tag(tag: str) -> bool:
-    return _tag_key(tag) == BOOTSTRAP_TAG
-
-
-def is_secret_memory_kind(kind: str) -> bool:
-    compact = "".join(character for character in kind.casefold() if character.isalnum())
-    return any(marker in compact for marker in _SECRET_MEMORY_KIND_MARKERS)
+is_bootstrap_tag = is_bootstrap_context_tag
 
 
 @dataclass(frozen=True)
@@ -95,6 +80,15 @@ class BootstrapSelectionSubmission:
 
 
 @dataclass(frozen=True)
+class BootstrapWritePlan:
+    """Prechecked conditional write plan bound to the observed tag ETag."""
+
+    current_tags: tuple[str, ...]
+    desired_tags: list[str]
+    expected_etag: str
+
+
+@dataclass(frozen=True)
 class BootstrapSelectionOutcome:
     """Result of processing a session startup selection update."""
 
@@ -103,6 +97,7 @@ class BootstrapSelectionOutcome:
     conflict: bool = False
     error: str | None = None
     login: bool = False
+    require_reload: bool = False
 
 
 def _preserved_query_params(form: Any) -> dict[str, str]:
@@ -179,6 +174,43 @@ async def read_memory_tags(api: DashboardAPI, scope: str, artifact_id: str) -> t
     return tags, etag
 
 
+def _bootstrap_view(
+    *,
+    eligible: bool,
+    reason: str | None,
+    state: Any,
+    is_current: bool,
+    secret_kind: bool,
+    artifact_id: str,
+    revision: int,
+    loaded: bool = False,
+    selected: bool | None = None,
+    tags: list[str] | None = None,
+    tag_items: list[dict[str, Any]] | None = None,
+    ordinary_tags: list[str] | None = None,
+    etag: str = "",
+    can_edit: bool = False,
+    read_error: ReadError | None = None,
+) -> dict[str, Any]:
+    return {
+        "eligible": eligible,
+        "reason": reason,
+        "state": state,
+        "is_current": is_current,
+        "loaded": loaded,
+        "selected": selected,
+        "tags": tags or [],
+        "tag_items": tag_items or [],
+        "ordinary_tags": ordinary_tags or [],
+        "etag": etag,
+        "can_edit": can_edit,
+        "read_error": read_error,
+        "secret_kind": secret_kind,
+        "artifact_id": artifact_id,
+        "revision": revision,
+    }
+
+
 async def load_bootstrap_selection(api: DashboardAPI, request: Request, ctx: dict[str, Any]) -> None:
     """Populate startup context eligibility and tag state for the currently selected note."""
 
@@ -189,48 +221,32 @@ async def load_bootstrap_selection(api: DashboardAPI, request: Request, ctx: dic
     scope = str(ctx["scope"])
     artifact_id = str(note["artifact"]["artifact_id"])
     revision = int(note["artifact"]["revision"])
-    is_active = note.get("state") == "active"
+    state = note.get("state")
     is_current = bool(note.get("is_current"))
     secret_kind = is_secret_memory_kind(str(note.get("kind") or ""))
 
-    if not is_active:
-        ctx["bootstrap_selection"] = {
-            "eligible": False,
-            "reason": "inactive",
-            "state": note.get("state"),
-            "is_current": is_current,
-            "loaded": False,
-            "selected": None,
-            "tags": [],
-            "tag_items": [],
-            "ordinary_tags": [],
-            "etag": "",
-            "can_edit": False,
-            "read_error": None,
-            "secret_kind": secret_kind,
-            "artifact_id": artifact_id,
-            "revision": revision,
-        }
+    if state != "active":
+        ctx["bootstrap_selection"] = _bootstrap_view(
+            eligible=False,
+            reason="inactive",
+            state=state,
+            is_current=is_current,
+            secret_kind=secret_kind,
+            artifact_id=artifact_id,
+            revision=revision,
+        )
         return
 
     if not is_current:
-        ctx["bootstrap_selection"] = {
-            "eligible": False,
-            "reason": "historical",
-            "state": note.get("state"),
-            "is_current": False,
-            "loaded": False,
-            "selected": None,
-            "tags": [],
-            "tag_items": [],
-            "ordinary_tags": [],
-            "etag": "",
-            "can_edit": False,
-            "read_error": None,
-            "secret_kind": secret_kind,
-            "artifact_id": artifact_id,
-            "revision": revision,
-        }
+        ctx["bootstrap_selection"] = _bootstrap_view(
+            eligible=False,
+            reason="historical",
+            state=state,
+            is_current=False,
+            secret_kind=secret_kind,
+            artifact_id=artifact_id,
+            revision=revision,
+        )
         return
 
     try:
@@ -238,53 +254,45 @@ async def load_bootstrap_selection(api: DashboardAPI, request: Request, ctx: dic
     except ReadError as error:
         if error.status == 401:
             raise
-        ctx["bootstrap_selection"] = {
-            "eligible": True,
-            "reason": "read_failed",
-            "state": "active",
-            "is_current": True,
-            "loaded": False,
-            "selected": None,
-            "tags": [],
-            "tag_items": [],
-            "ordinary_tags": [],
-            "etag": "",
-            "can_edit": False,
-            "read_error": error,
-            "secret_kind": secret_kind,
-            "artifact_id": artifact_id,
-            "revision": revision,
-        }
+        ctx["bootstrap_selection"] = _bootstrap_view(
+            eligible=True,
+            reason="read_failed",
+            state="active",
+            is_current=True,
+            secret_kind=secret_kind,
+            artifact_id=artifact_id,
+            revision=revision,
+            read_error=error,
+        )
         return
 
     selected = any(is_bootstrap_tag(tag) for tag in tags)
     ordinary_tags = [tag for tag in tags if not is_bootstrap_tag(tag)]
     tag_items = [{"label": tag, "is_startup": is_bootstrap_tag(tag)} for tag in tags]
     can_edit = await _can_replace(request, api, scope, "atomic-memory", artifact_id)
-    ctx["bootstrap_selection"] = {
-        "eligible": True,
-        "reason": None,
-        "state": "active",
-        "is_current": True,
-        "loaded": True,
-        "selected": selected,
-        "tags": tags,
-        "tag_items": tag_items,
-        "ordinary_tags": ordinary_tags,
-        "etag": etag if can_edit else "",
-        "can_edit": can_edit,
-        "read_error": None,
-        "secret_kind": secret_kind,
-        "artifact_id": artifact_id,
-        "revision": revision,
-    }
+    ctx["bootstrap_selection"] = _bootstrap_view(
+        eligible=True,
+        reason=None,
+        state="active",
+        is_current=True,
+        secret_kind=secret_kind,
+        artifact_id=artifact_id,
+        revision=revision,
+        loaded=True,
+        selected=selected,
+        tags=tags,
+        tag_items=tag_items,
+        ordinary_tags=ordinary_tags,
+        etag=etag if can_edit else "",
+        can_edit=can_edit,
+    )
 
     if ctx.get("bootstrap_feedback") is None:
         status_param = request.query_params.get("bootstrap_status")
         if status_param == "added" and selected:
-            ctx["bootstrap_feedback"] = {"status": "added", "conflict": False, "error": None}
+            ctx["bootstrap_feedback"] = {"status": "added", "conflict": False, "error": None, "require_reload": False}
         elif status_param == "removed" and not selected:
-            ctx["bootstrap_feedback"] = {"status": "removed", "conflict": False, "error": None}
+            ctx["bootstrap_feedback"] = {"status": "removed", "conflict": False, "error": None, "require_reload": False}
 
 
 def _updated_tags(current_tags: list[str], action: str) -> list[str]:
@@ -301,7 +309,7 @@ def _map_write_error(response: Any) -> BootstrapSelectionOutcome:
     if response.status_code == 403:
         return BootstrapSelectionOutcome(status=403, error="forbidden")
     if response.status_code == 412:
-        return BootstrapSelectionOutcome(status=412, conflict=True)
+        return BootstrapSelectionOutcome(status=412, conflict=True, require_reload=True)
     if response.status_code == 428:
         return BootstrapSelectionOutcome(status=428, error="missing_precondition")
     if response.status_code == 422:
@@ -318,6 +326,8 @@ def _map_write_error(response: Any) -> BootstrapSelectionOutcome:
         if "limit" in text.lower() or "too_long" in text.lower():
             return BootstrapSelectionOutcome(status=422, error="tag_limit")
         return BootstrapSelectionOutcome(status=422, error="invalid_request")
+    if response.status_code >= 500:
+        return BootstrapSelectionOutcome(status=503, error="write_uncertain", require_reload=True)
     return BootstrapSelectionOutcome(status=503, error="service_unavailable")
 
 
@@ -360,33 +370,12 @@ async def _read_tags_for_write(
         return BootstrapSelectionOutcome(status=503, error="read_failed")
 
 
-async def _verify_tags_after_write(
-    api: DashboardAPI,
-    submission: BootstrapSelectionSubmission,
-) -> BootstrapSelectionOutcome:
-    """Re-read tags after confirmation to verify the persisted state before reporting success."""
-
-    try:
-        verified_tags, _ = await read_memory_tags(api, submission.scope, submission.artifact_id)
-    except ReadError as error:
-        if error.status == 401:
-            return BootstrapSelectionOutcome(status=401, login=True)
-        return BootstrapSelectionOutcome(status=503, error="readback_failed")
-    has_startup_tag = any(is_bootstrap_tag(tag) for tag in verified_tags)
-    if has_startup_tag != (submission.action == "add"):
-        return BootstrapSelectionOutcome(status=412, conflict=True)
-    return BootstrapSelectionOutcome(
-        status=200,
-        action="added" if submission.action == "add" else "removed",
-    )
-
-
-async def submit_bootstrap_selection(
+async def _prepare_bootstrap_write(
     request: Request,
     api: DashboardAPI,
     submission: BootstrapSelectionSubmission,
-) -> BootstrapSelectionOutcome:
-    """Validate eligibility, permissions, and ETag precondition, then update and verify tags."""
+) -> BootstrapWritePlan | BootstrapSelectionOutcome:
+    """Validate submission inputs, target eligibility, authority, and ETag before writing."""
 
     if submission.action not in BOOTSTRAP_ACTIONS:
         return BootstrapSelectionOutcome(status=422, error="invalid_request")
@@ -403,17 +392,71 @@ async def submit_bootstrap_selection(
         return current
     current_tags, current_etag = current
     if current_etag != submission.expected_etag:
-        return BootstrapSelectionOutcome(status=412, conflict=True)
+        return BootstrapSelectionOutcome(status=412, conflict=True, require_reload=True)
 
-    desired_tags = _updated_tags(current_tags, submission.action)
-    response = await api.send(
-        "PUT",
-        _tags_path(submission.scope, submission.artifact_id),
-        {"tags": desired_tags},
-        headers={"If-Match": submission.expected_etag},
+    return BootstrapWritePlan(
+        current_tags=tuple(current_tags),
+        desired_tags=_updated_tags(current_tags, submission.action),
+        expected_etag=submission.expected_etag,
     )
+
+
+async def _write_tags_conditionally(
+    api: DashboardAPI,
+    submission: BootstrapSelectionSubmission,
+    plan: BootstrapWritePlan,
+) -> BootstrapSelectionOutcome | None:
+    """Execute one conditional PUT carrying the observed ETag in If-Match."""
+
+    try:
+        response = await api.send(
+            "PUT",
+            _tags_path(submission.scope, submission.artifact_id),
+            {"tags": plan.desired_tags},
+            headers={"If-Match": plan.expected_etag},
+        )
+    except ReadError as error:
+        if error.status == 401:
+            return BootstrapSelectionOutcome(status=401, login=True)
+        return BootstrapSelectionOutcome(status=503, error="write_uncertain", require_reload=True)
     if response.status_code != 200:
         return _map_write_error(response)
+    return None
+
+
+async def _verify_tags_after_write(
+    api: DashboardAPI,
+    submission: BootstrapSelectionSubmission,
+) -> BootstrapSelectionOutcome:
+    """Re-read tags after confirmation to verify the persisted state before reporting success."""
+
+    try:
+        verified_tags, _ = await read_memory_tags(api, submission.scope, submission.artifact_id)
+    except ReadError as error:
+        if error.status == 401:
+            return BootstrapSelectionOutcome(status=401, login=True)
+        return BootstrapSelectionOutcome(status=503, error="readback_failed", require_reload=True)
+    has_startup_tag = any(is_bootstrap_tag(tag) for tag in verified_tags)
+    if has_startup_tag != (submission.action == "add"):
+        return BootstrapSelectionOutcome(status=412, conflict=True, require_reload=True)
+    return BootstrapSelectionOutcome(
+        status=200,
+        action="added" if submission.action == "add" else "removed",
+    )
+
+
+async def submit_bootstrap_selection(
+    request: Request,
+    api: DashboardAPI,
+    submission: BootstrapSelectionSubmission,
+) -> BootstrapSelectionOutcome:
+    """Run submission precheck, conditional tag write, and post-write readback verification."""
+
+    prepared = await _prepare_bootstrap_write(request, api, submission)
+    if isinstance(prepared, BootstrapSelectionOutcome):
+        return prepared
+    if write_failure := await _write_tags_conditionally(api, submission, prepared):
+        return write_failure
     return await _verify_tags_after_write(api, submission)
 
 

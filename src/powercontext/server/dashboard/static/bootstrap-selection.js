@@ -14,16 +14,66 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 (() => {
-  function closeConfirm(details) {
+  let writeState = 'idle'; // 'idle' | 'submitting' | 'uncertain'
+
+  function allPanels() {
+    return Array.from(document.querySelectorAll('[data-bootstrap-selection]'));
+  }
+
+  function allForms() {
+    return Array.from(document.querySelectorAll('form[data-bootstrap-form]'));
+  }
+
+  function findBootstrapForm(target) {
+    if (!target) return null;
+    if (typeof target.matches === 'function' && target.matches('form[data-bootstrap-form]')) return target;
+    return typeof target.closest === 'function' ? target.closest('form[data-bootstrap-form]') : null;
+  }
+
+  function closeConfirm(details, restoreFocus) {
     if (!details) return;
     details.open = false;
+    if (!restoreFocus) return;
     const summary = details.querySelector('summary');
     if (summary && typeof summary.focus === 'function') summary.focus();
   }
 
-  function setSubmitting(form, pending) {
-    const submit = form && form.querySelector('[data-bootstrap-submit]');
-    if (submit) submit.disabled = pending;
+  function setAllSubmitting(pending) {
+    allForms().forEach(form => {
+      const submit = form.querySelector('[data-bootstrap-submit]');
+      if (submit) {
+        submit.disabled = pending;
+        submit.setAttribute('aria-disabled', pending ? 'true' : 'false');
+      }
+      const cancel = form.querySelector('[data-bootstrap-cancel]');
+      if (cancel) cancel.disabled = pending;
+    });
+  }
+
+  function markUncertainOutcome() {
+    writeState = 'uncertain';
+    setAllSubmitting(true);
+    allPanels().forEach(panel => {
+      panel.setAttribute('data-bootstrap-uncertain', 'true');
+      const notice = panel.querySelector('[data-bootstrap-uncertain-notice]');
+      if (notice) notice.hidden = false;
+      const details = panel.querySelector('details[data-bootstrap-confirm]');
+      if (details) {
+        closeConfirm(details, false);
+        details.hidden = true;
+        const toggle = details.querySelector('[data-bootstrap-toggle]');
+        if (toggle) toggle.setAttribute('aria-disabled', 'true');
+      }
+    });
+  }
+
+  function hasUncertainPanel() {
+    return allPanels().some(panel => panel.getAttribute('data-bootstrap-uncertain') === 'true');
+  }
+
+  function resetIdleState() {
+    writeState = 'idle';
+    setAllSubmitting(false);
   }
 
   function stripStatusQuery() {
@@ -40,9 +90,15 @@ limitations under the License.
 
   document.addEventListener('click', event => {
     const cancel = event.target && event.target.closest ? event.target.closest('[data-bootstrap-cancel]') : null;
-    if (!cancel) return;
-    event.preventDefault();
-    closeConfirm(cancel.closest('details[data-bootstrap-confirm]'));
+    if (cancel) {
+      event.preventDefault();
+      closeConfirm(cancel.closest('details[data-bootstrap-confirm]'), true);
+      return;
+    }
+    const toggle = event.target && event.target.closest ? event.target.closest('[data-bootstrap-toggle]') : null;
+    if (toggle && writeState !== 'idle') {
+      event.preventDefault();
+    }
   });
 
   document.addEventListener('keydown', event => {
@@ -51,31 +107,67 @@ limitations under the License.
     const details = active && active.closest ? active.closest('details[data-bootstrap-confirm][open]') : null;
     if (!details) return;
     event.preventDefault();
-    closeConfirm(details);
+    closeConfirm(details, true);
+  });
+
+  document.addEventListener('submit', event => {
+    if (event.defaultPrevented) return;
+    const form = findBootstrapForm(event.target);
+    if (!form) return;
+    if (writeState !== 'idle') {
+      event.preventDefault();
+      return;
+    }
+    writeState = 'submitting';
+    setAllSubmitting(true);
+  });
+
+  document.addEventListener('htmx:beforeRequest', event => {
+    const form = findBootstrapForm(event.detail && event.detail.elt);
+    if (!form) return;
+    if (writeState !== 'idle') {
+      event.preventDefault();
+      return;
+    }
+    writeState = 'submitting';
+    setAllSubmitting(true);
   });
 
   document.addEventListener('htmx:beforeSend', event => {
-    const elt = event.detail && event.detail.elt;
-    const form = elt && elt.matches && elt.matches('form[data-bootstrap-form]')
-      ? elt
-      : (elt && elt.closest ? elt.closest('form[data-bootstrap-form]') : null);
-    if (form) setSubmitting(form, true);
+    const form = findBootstrapForm(event.detail && event.detail.elt);
+    if (!form) return;
+    writeState = 'submitting';
+    setAllSubmitting(true);
   });
 
-  for (const name of ['htmx:afterRequest', 'htmx:sendError', 'htmx:responseError']) {
+  for (const name of ['htmx:sendError', 'htmx:timeout', 'htmx:sendAbort', 'htmx:responseError']) {
     document.addEventListener(name, event => {
-      const elt = event.detail && event.detail.elt;
-      const form = elt && elt.matches && elt.matches('form[data-bootstrap-form]')
-        ? elt
-        : (elt && elt.closest ? elt.closest('form[data-bootstrap-form]') : null);
-      if (form) setSubmitting(form, false);
+      const form = findBootstrapForm(event.detail && event.detail.elt);
+      if (!form || !form.isConnected) return;
+      markUncertainOutcome();
     });
   }
 
+  document.addEventListener('htmx:afterRequest', event => {
+    const form = findBootstrapForm(event.detail && event.detail.elt);
+    if (!form) return;
+    if (!form.isConnected) {
+      resetIdleState();
+      return;
+    }
+    if (!(event.detail && event.detail.successful)) {
+      markUncertainOutcome();
+    }
+  });
+
   window.addEventListener('pageshow', () => {
-    document.querySelectorAll('form[data-bootstrap-form]').forEach(form => setSubmitting(form, false));
+    if (hasUncertainPanel() || writeState === 'uncertain') return;
+    resetIdleState();
   });
 
   document.addEventListener('DOMContentLoaded', stripStatusQuery);
-  document.addEventListener('htmx:afterSwap', stripStatusQuery);
+  document.addEventListener('htmx:afterSwap', () => {
+    if (!hasUncertainPanel()) resetIdleState();
+    stripStatusQuery();
+  });
 })();

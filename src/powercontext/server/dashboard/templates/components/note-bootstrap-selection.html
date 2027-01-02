@@ -41,11 +41,12 @@ limitations under the License.
       {% elif bootstrap_feedback.status == 'removed' %}
         <p class="alert alert-success py-2 px-3 small mb-3" role="status" data-bootstrap-feedback="removed">{{ t.bootstrap_feedback_removed }}</p>
       {% elif bootstrap_feedback.conflict %}
-        <p class="alert alert-warning py-2 px-3 small mb-3" role="alert" data-bootstrap-feedback="conflict">{{ t.bootstrap_conflict }} <a class="alert-link ms-1" href="{{ reload_url }}">{{ t.bootstrap_reload }} &rarr;</a></p>
+        <p class="alert alert-warning py-2 px-3 small mb-3" role="alert" data-bootstrap-feedback="conflict">{{ t.bootstrap_conflict }} <a class="alert-link ms-1 text-nowrap" href="{{ reload_url }}">{{ t.bootstrap_reload }} &rarr;</a></p>
       {% elif bootstrap_feedback.error %}
-        <p class="alert alert-danger py-2 px-3 small mb-3" role="alert" data-bootstrap-feedback="{{ bootstrap_feedback.error }}">{{ t.get('bootstrap_error_' ~ bootstrap_feedback.error, t.bootstrap_error_service_unavailable) }}</p>
+        <p class="alert {{ 'alert-warning' if bootstrap_feedback.get('require_reload') else 'alert-danger' }} py-2 px-3 small mb-3" role="alert" data-bootstrap-feedback="{{ bootstrap_feedback.error }}">{{ t.get('bootstrap_error_' ~ bootstrap_feedback.error, t.bootstrap_error_service_unavailable) }}{% if bootstrap_feedback.get('require_reload') %} <a class="alert-link ms-1 text-nowrap" href="{{ reload_url }}">{{ t.bootstrap_reload }} &rarr;</a>{% endif %}</p>
       {% endif %}
     {% endif %}
+    <p class="alert alert-warning py-2 px-3 small mb-3" role="alert" data-bootstrap-uncertain-notice hidden>{{ t.bootstrap_error_write_uncertain }} <a class="alert-link ms-1 text-nowrap" href="{{ reload_url }}">{{ t.bootstrap_reload }} &rarr;</a></p>
 
     {% if bs.reason == 'inactive' %}
       <p class="small text-secondary mb-0">{{ t.bootstrap_inactive_notice }}</p>
@@ -70,8 +71,8 @@ limitations under the License.
         {% endif %}
       </div>
 
-      {% if bootstrap_feedback and bootstrap_feedback.conflict %}
-        {# Require an explicit reload after a 412 conflict so the user reviews the concurrent changes first. #}
+      {% if bootstrap_feedback and (bootstrap_feedback.conflict or bootstrap_feedback.get('require_reload')) %}
+        {# Require an explicit reload after a conflict or uncertain write outcome so the user reviews the latest tags first. #}
       {% elif not bs.can_edit %}
         <p class="small text-secondary mb-0" data-bootstrap-readonly>{{ t.bootstrap_read_only_notice }}</p>
       {% else %}

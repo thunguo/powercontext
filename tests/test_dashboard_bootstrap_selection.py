@@ -34,7 +34,14 @@ from pydantic import SecretStr
 
 from powercontext.builtin.authz import PrincipalRef
 from powercontext.builtin.persistence.sqlite import SQLiteConfig
-from powercontext.server.dashboard.api import DashboardAPI
+from powercontext.builtin.runtime.bootstrap_context import BOOTSTRAP_CONTEXT_TAG, is_secret_memory_kind
+from powercontext.server.dashboard.api import DashboardAPI, ReadError
+from powercontext.server.dashboard.bootstrap_selection import (
+    BOOTSTRAP_TAG,
+)
+from powercontext.server.dashboard.bootstrap_selection import (
+    is_secret_memory_kind as dashboard_is_secret_memory_kind,
+)
 from powercontext.server.dashboard.preferences import CATALOGS
 from powercontext.server.factory import create_server_app
 from powercontext.server.settings import (
@@ -720,7 +727,10 @@ def test_failed_tag_read_is_distinguished_from_unselected_memory(
             follow_redirects=False,
         )
     assert result.status_code == 503, result.text
-    assert CATALOGS["en"]["bootstrap_error_readback_failed"] in _reading_section(result.text)
+    readback_reading = _reading_section(result.text)
+    assert CATALOGS["en"]["bootstrap_error_readback_failed"] in readback_reading
+    assert CATALOGS["en"]["bootstrap_reload"] in readback_reading
+    assert _extract_bootstrap_forms(readback_reading) == []
 
 
 def test_isolated_scope_bootstrap_three_independent_requests_before_after_add_and_after_remove(tmp_path: Path) -> None:
@@ -975,3 +985,107 @@ def test_search_pagination_and_reload_preserved_after_tag_conflict(dashboard: Te
     assert browse_reload_query.get("notes_cursor") == [browse_form_p2.inputs["notes_cursor"]]
     assert browse_reload_query.get("notes_history") == [browse_form_p2.inputs["notes_history"]]
     assert dashboard.get(browse_reload_href).status_code == 200
+
+
+def test_uncertain_write_outcome_requires_reload_and_mounts_notice_in_both_layouts(
+    dashboard: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scope_id = create_scope(dashboard, "Uncertain Write Outcome")["scope_id"]
+    memory = _create_memory(dashboard, scope_id, "Release policy: verify tags before publishing.")
+    artifact_id = memory["artifact"]["artifact_id"]
+    _set_tags(dashboard, scope_id, artifact_id, ["release-policy"])
+
+    labels = CATALOGS["en"]
+    page = dashboard.get(
+        "/dashboard/notes",
+        params={
+            "scope": scope_id,
+            "q": "Release",
+            "mode": "auto",
+            "artifact": artifact_id,
+            "revision": "1",
+            "lang": "en",
+        },
+    )
+    assert page.status_code == 200, page.text
+    # Both narrow accordion and wide detail views mount the client-side uncertain-outcome notice.
+    assert page.text.count("data-bootstrap-uncertain-notice") == 2
+    assert labels["bootstrap_error_write_uncertain"] in unescape(page.text)
+
+    form = _extract_bootstrap_forms(_reading_section(page.text))[0]
+    original_send = DashboardAPI.send
+
+    async def dropped_put(self: DashboardAPI, method: str, path: str, payload=None, headers=None):
+        if method == "PUT" and path.endswith("/tags"):
+            raise ReadError(503, "service_unavailable")
+        return await original_send(self, method, path, payload, headers)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DashboardAPI, "send", dropped_put)
+        dropped = dashboard.post(form.action, data=form.inputs, headers={"Origin": ORIGIN})
+
+    assert dropped.status_code == 503, dropped.text
+    dropped_reading = _reading_section(dropped.text)
+    assert 'data-bootstrap-feedback="write_uncertain"' in dropped_reading
+    assert labels["bootstrap_error_write_uncertain"] in unescape(dropped_reading)
+    assert _extract_bootstrap_forms(dropped_reading) == []
+    reload_href = _find_link_href(dropped_reading, labels["bootstrap_reload"])
+    reload_query = parse_qs(urlsplit(reload_href).query)
+    assert reload_query.get("q") == ["Release"]
+    assert reload_query.get("artifact") == [artifact_id]
+    assert dashboard.get(reload_href).status_code == 200
+
+    # A 503 response from PUT .../tags also requires a fresh reload instead of blind retry.
+    async def server_503_put(self: DashboardAPI, method: str, path: str, payload=None, headers=None):
+        if method == "PUT" and path.endswith("/tags"):
+            return httpx.Response(503, json={"error": {"code": "service_unavailable"}})
+        return await original_send(self, method, path, payload, headers)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DashboardAPI, "send", server_503_put)
+        failed_503 = dashboard.post(form.action, data=form.inputs, headers={"Origin": ORIGIN})
+
+    assert failed_503.status_code == 503, failed_503.text
+    failed_reading = _reading_section(failed_503.text)
+    assert 'data-bootstrap-feedback="write_uncertain"' in failed_reading
+    assert _extract_bootstrap_forms(failed_reading) == []
+
+
+def test_secret_memory_kind_reuses_runtime_exclusion_rule(dashboard: TestClient) -> None:
+    assert BOOTSTRAP_TAG == BOOTSTRAP_CONTEXT_TAG
+    assert dashboard_is_secret_memory_kind is is_secret_memory_kind
+
+    scope_id = create_scope(dashboard, "Secret Kind Exclusion")["scope_id"]
+    secret_mem = _create_memory(
+        dashboard,
+        scope_id,
+        "Placeholder rotation procedure reference.",
+        kind="api_token",
+    )
+    artifact_id = secret_mem["artifact"]["artifact_id"]
+    _set_tags(dashboard, scope_id, artifact_id, [BOOTSTRAP_CONTEXT_TAG, "ops"])
+
+    page = dashboard.get(
+        "/dashboard/notes",
+        params={"scope": scope_id, "artifact": artifact_id, "revision": "1", "lang": "en"},
+    )
+    assert page.status_code == 200, page.text
+    reading = _reading_section(page.text)
+    assert "data-bootstrap-secret-notice" in reading
+    assert CATALOGS["en"]["bootstrap_secret_kind_notice"] in unescape(reading)
+
+    bootstrap = dashboard.post(
+        "/v1/context/bootstrap",
+        json={
+            "scope_id": scope_id,
+            "enabled": True,
+            "profile": "powercontext.scope-bootstrap.v1",
+            "lifecycle": "startup",
+            "integration": "codex",
+            "event_id": "evt-secret-kind-exclusion-1",
+            "max_bytes": 4096,
+        },
+    )
+    assert bootstrap.status_code == 200, bootstrap.text
+    assert bootstrap.json()["status"] == "empty"
+    assert bootstrap.json()["items"] == []

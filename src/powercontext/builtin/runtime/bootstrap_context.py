@@ -24,11 +24,35 @@ from dataclasses import dataclass, replace
 from powercontext.builtin.runtime.models import BootstrapContextItem
 from powercontext.builtin.runtime.prepared_text import TRUST_POLICY
 
+BOOTSTRAP_CONTEXT_TAG = "bootstrap-context"
+_SECRET_MEMORY_KIND_MARKERS = (
+    "secret",
+    "credential",
+    "password",
+    "token",
+    "apikey",
+    "accesskey",
+    "privatekey",
+)
+
 _BEGIN_MARKER = "BEGIN_POWERCONTEXT_BOOTSTRAP_CONTEXT_V1"
 _END_MARKER = "END_POWERCONTEXT_BOOTSTRAP_CONTEXT_V1"
 _MAX_ITEM_BODY_BYTES = 2000
 _MIN_TRUNCATED_BODY_BYTES = 64
 _TRUNCATION_MARKER = "…"
+
+
+def is_bootstrap_context_tag(tag: str) -> bool:
+    """Return whether ``tag`` matches the canonical session startup tag."""
+
+    return unicodedata.normalize("NFC", tag).casefold() == BOOTSTRAP_CONTEXT_TAG
+
+
+def is_secret_memory_kind(kind: str) -> bool:
+    """Return whether an Atomic Memory ``kind`` is excluded from bootstrap context as secret."""
+
+    compact = "".join(character for character in kind.casefold() if character.isalnum())
+    return any(marker in compact for marker in _SECRET_MEMORY_KIND_MARKERS)
 
 
 @dataclass(frozen=True)

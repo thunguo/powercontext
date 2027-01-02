@@ -1272,6 +1272,7 @@
   "bootstrap_error_tag_limit": "此记忆已达到部署的标签数量上限。请先移除其他标签后再添加 bootstrap-context。",
   "bootstrap_error_read_failed": "保存前无法读取此记忆的当前标签，未修改任何标签。",
   "bootstrap_error_readback_failed": "标签已更新，但回读验证保存结果失败。请重新加载以确认当前状态。",
+  "bootstrap_error_write_uncertain": "本次更新未收到确认响应，标签可能已变更也可能未变更。请先重新加载核对当前标签后再试。",
   "bootstrap_error_not_found": "未找到此记忆。",
   "bootstrap_error_invalid_request": "会话启动选择请求无效。请重新加载后再试。",
   "bootstrap_error_service_unavailable": "暂时无法更新会话启动选择，请稍后重试。"
