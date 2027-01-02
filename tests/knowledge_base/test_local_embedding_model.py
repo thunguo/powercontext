@@ -267,6 +267,71 @@ def test_additional_pinned_english_model_resolves_metadata_and_distinct_profile(
     asyncio.run(run_setup())
 
 
+@pytest.mark.parametrize(
+    ("fastembed_version", "metadata_repo"),
+    [
+        ("0.7.0", "qdrant/bge-small-en-v1.5-onnx-q"),
+        ("0.9.1", "Qdrant/bge-small-en-v1.5-onnx-Q"),
+    ],
+)
+def test_english_embedding_accepts_fastembed_repo_casing_variants(
+    tmp_path, monkeypatch, fastembed_version: str, metadata_repo: str
+):
+    class _FakeTextEmbedding:
+        @staticmethod
+        def list_supported_models():
+            return [
+                {
+                    "model": _EN_MODEL,
+                    "dim": 384,
+                    "sources": {"hf": metadata_repo},
+                    "model_file": "model_optimized.onnx",
+                }
+            ]
+
+    orig_version = importlib.metadata.version
+    monkeypatch.setitem(sys.modules, "fastembed", SimpleNamespace(TextEmbedding=_FakeTextEmbedding))
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda name: fastembed_version if name == "fastembed" else orig_version(name),
+    )
+
+    emb = Embedding(_EN_MODEL, str(tmp_path / "models"))
+    assert emb.model_name == _EN_MODEL
+    assert emb.repo_id == "Qdrant/bge-small-en-v1.5-onnx-Q"
+    assert emb.revision == _EN_REVISION
+    assert emb.dimension == 384
+    assert emb.profile == identity(
+        "fastembed-v1",
+        _EN_MODEL,
+        384,
+        _EN_REVISION,
+        fastembed_version,
+        "passage_embed/query_embed;reject-overlong",
+    )
+
+
+@pytest.mark.parametrize("bad_repo", ["Qdrant/bge-small-en-v1.5-onnx", None, 123])
+def test_english_embedding_rejects_mismatched_or_missing_fastembed_repo(tmp_path, monkeypatch, bad_repo: object):
+    class _FakeTextEmbedding:
+        @staticmethod
+        def list_supported_models():
+            return [
+                {
+                    "model": _EN_MODEL,
+                    "dim": 384,
+                    "sources": {"hf": bad_repo},
+                    "model_file": "model_optimized.onnx",
+                }
+            ]
+
+    monkeypatch.setitem(sys.modules, "fastembed", SimpleNamespace(TextEmbedding=_FakeTextEmbedding))
+
+    with pytest.raises(RuntimeError, match="Pinned repository"):
+        Embedding(_EN_MODEL, str(tmp_path / "models"))
+
+
 @pytest.mark.parametrize("bad_model", ["", "unknown/model", "BAAI/bge-large-en-v1.5"])
 def test_unknown_or_unpinned_model_raises_actionable_error_listing_supported_models(tmp_path, bad_model):
     with pytest.raises(ValueError, match="Unsupported embedding model") as exc_info:

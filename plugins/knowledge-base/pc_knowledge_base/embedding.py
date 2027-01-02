@@ -91,7 +91,7 @@ class Embedding:
             raise RuntimeError(message)
         sources = meta.get("sources")
         hf_repo = sources.get("hf") if isinstance(sources, dict) else None
-        if hf_repo != spec.repo_id:
+        if not isinstance(hf_repo, str) or hf_repo.lower() != spec.repo_id.lower():
             message = f"Pinned repository {spec.repo_id!r} for {model} does not match FastEmbed metadata {hf_repo!r}"
             raise RuntimeError(message)
         model_file = meta.get("model_file")
