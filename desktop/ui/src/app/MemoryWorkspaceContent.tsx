@@ -1260,6 +1260,7 @@ export function MemoryWorkspaceContent({
     setDetail,
     searchRetrying,
     detailRetrying,
+    searchRetryBlocked,
     detailRetryBlocked,
     searchRefreshTick,
     searchRetryButtonRef,
@@ -2395,6 +2396,7 @@ export function MemoryWorkspaceContent({
                   <ReadRetryAction
                     buttonRef={searchRetryButtonRef}
                     retrying={searchRetrying}
+                    disabled={searchRetryBlocked}
                     retryLabel={t.retry}
                     retryingLabel={t.retrying}
                     statusLabel={t.searching}

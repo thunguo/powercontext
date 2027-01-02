@@ -137,9 +137,10 @@ type CoordinatorOptions = {
  * - Initial reads and manual retries execute through the same request runner
  *   and stale-response guard (`token`, `contextKey`, `readAccessVersion`).
  * - Rapid retry activations are deduplicated synchronously per channel.
- * - A scheduled or active search refresh blocks starting a conflicting detail
- *   retry, and an already-running detail retry completes cleanly before a
- *   pending search refresh proceeds.
+ * - Search and detail retries are mutually exclusive while the other channel
+ *   has an active or pending read (both share native `memory_reads`), and an
+ *   already-running detail retry completes cleanly before a pending search
+ *   refresh proceeds.
  */
 export function useMemoryReadCoordinator({
   contextKey,
@@ -249,6 +250,13 @@ export function useMemoryReadCoordinator({
         if (
           channel === "detail" &&
           (searchSlotRef.current.phase !== "idle" ||
+            pendingSearchRefreshRef.current)
+        ) {
+          return false;
+        }
+        if (
+          channel === "search" &&
+          (detailSlotRef.current.phase !== "idle" ||
             pendingSearchRefreshRef.current)
         ) {
           return false;
@@ -440,13 +448,18 @@ export function useMemoryReadCoordinator({
 
   const searchRetrying = searchPhase === "retrying";
   const detailRetrying = detailPhase === "retrying";
+  const searchRetryBlocked =
+    detailPhase !== "idle" ||
+    searchRefreshPending ||
+    searchPhase === "scheduled" ||
+    searchPhase === "loading";
   const detailRetryBlocked = searchPhase !== "idle" || searchRefreshPending;
 
   useEffect(() => {
-    if (!searchRetrying) {
+    if (!searchRetrying && !searchRetryBlocked) {
       restoreRetryFocus(searchSlotRef.current, searchRetryButtonRef.current);
     }
-  }, [search, searchRetrying]);
+  }, [search, searchRetrying, searchRetryBlocked]);
 
   useEffect(() => {
     if (!detailRetrying && !detailRetryBlocked) {
@@ -461,6 +474,7 @@ export function useMemoryReadCoordinator({
     setDetail,
     searchRetrying,
     detailRetrying,
+    searchRetryBlocked,
     detailRetryBlocked,
     searchRefreshTick,
     searchRetryButtonRef,
