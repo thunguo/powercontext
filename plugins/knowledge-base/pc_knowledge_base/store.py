@@ -476,16 +476,44 @@ class Store:
                 if not error.orig or error.orig.args[0] != 1091:
                     raise
 
+    @staticmethod
+    async def _sqlite_schema_ready(c) -> bool:
+        expected_tables = {table.name for table in metadata.sorted_tables} | {"kb_fts"}
+        expected_indexes = {index.name for table in metadata.sorted_tables for index in table.indexes if index.name} | {
+            "kb_chunk_row_scope",
+            "kb_doc_index_path",
+            "kb_empty_docs",
+            "kb_doc_index_lexical",
+        }
+        rows = (await c.execute(text("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')"))).all()
+        existing_tables = {name for kind, name in rows if kind == "table"}
+        existing_indexes = {name for kind, name in rows if kind == "index"}
+        if not (expected_tables <= existing_tables and expected_indexes <= existing_indexes):
+            return False
+        columns = (await c.execute(text(f"PRAGMA table_info({doc_index.name})"))).all()
+        return any(col[1] == "lexical_version" for col in columns)
+
     async def initialize(self):
-        async with self.engine.begin() as c:
-            await self._ensure_tables(c)
-            if self.backend == "sqlite":
-                await self._ensure_sqlite_schema(c)
-                if self.embedding_profile is not None:
+        if self.backend == "sqlite":
+            async with self.engine.connect() as c:
+                ready = await self._sqlite_schema_ready(c)
+                if ready and self.embedding_profile is not None:
                     await self._verify_embedding_compatibility_in_tx(c, self.embedding_profile)
-            else:
+            if not ready:
+                async with self.engine.begin() as c:
+                    # Acquire the SQLite write lock up front so concurrent startup DDL
+                    # serializes via busy_timeout instead of deadlocking on read->write upgrade.
+                    await c.execute(text("BEGIN IMMEDIATE"))
+                    await self._ensure_tables(c)
+                    await self._ensure_sqlite_schema(c)
+                    if self.embedding_profile is not None:
+                        await self._verify_embedding_compatibility_in_tx(c, self.embedding_profile)
+                    await self._ensure_lexical_version_column(c)
+        else:
+            async with self.engine.begin() as c:
+                await self._ensure_tables(c)
                 await self._ensure_native_schema(c)
-            await self._ensure_lexical_version_column(c)
+                await self._ensure_lexical_version_column(c)
         if self.embedding_profile is not None:
             await self.bind_embedding_profile(self.embedding_profile, model=self.embedding_model)
         if self.backend == "sqlite":
