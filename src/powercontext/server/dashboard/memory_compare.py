@@ -38,6 +38,10 @@ MAX_SIMILAR_QUERY_LENGTH = 8_192
 SIMILAR_SEARCH_LIMIT = 6
 SIMILAR_DISPLAY_LIMIT = 5
 SIMILAR_PREVIEW_CHARS = 240
+# Exact LCS DP budget per comparison (cells = len(a) * len(b) after prefix/suffix trimming),
+# and upper item limit before falling back to a single bounded replace block.
+MAX_LCS_CELLS = 50_000
+MAX_MATCHER_ITEMS = 4_000
 
 # Keep dotted version numbers (e.g. 3.11, 1.20.4) intact as single tokens while splitting
 # non-ASCII characters (including Chinese) individually so small edits stand out cleanly.
@@ -224,13 +228,116 @@ def _merge_segments(raw: list[DiffSegment]) -> tuple[DiffSegment, ...]:
     return tuple(merged)
 
 
+def _invert_opcodes(opcodes: Sequence[tuple[str, int, int, int, int]]) -> list[tuple[str, int, int, int, int]]:
+    swap_tag = {"equal": "equal", "delete": "insert", "insert": "delete", "replace": "replace"}
+    return [(swap_tag[tag], j1, j2, i1, i2) for tag, i1, i2, j1, j2 in opcodes]
+
+
+def _lcs_matches(a: Sequence[str], b: Sequence[str]) -> list[tuple[int, int]]:
+    m, n = len(a), len(b)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m - 1, -1, -1):
+        ai = a[i]
+        row = dp[i]
+        next_row = dp[i + 1]
+        for j in range(n - 1, -1, -1):
+            if ai == b[j]:
+                row[j] = next_row[j + 1] + 1
+            else:
+                row[j] = next_row[j] if next_row[j] >= row[j + 1] else row[j + 1]
+
+    matches: list[tuple[int, int]] = []
+    i = j = 0
+    while i < m and j < n:
+        if a[i] == b[j]:
+            matches.append((i, j))
+            i += 1
+            j += 1
+        elif dp[i + 1][j] >= dp[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return matches
+
+
+def _append_gap(opcodes: list[tuple[str, int, int, int, int]], ai: int, mi: int, bj: int, mj: int) -> None:
+    if ai < mi and bj < mj:
+        opcodes.append(("replace", ai, mi, bj, mj))
+    elif ai < mi:
+        opcodes.append(("delete", ai, mi, bj, mj))
+    elif bj < mj:
+        opcodes.append(("insert", ai, mi, bj, mj))
+
+
+def _matches_to_opcodes(matches: Sequence[tuple[int, int]], m: int, n: int) -> list[tuple[str, int, int, int, int]]:
+    opcodes: list[tuple[str, int, int, int, int]] = []
+    ai = bj = idx = 0
+    total = len(matches)
+    while idx < total:
+        mi, mj = matches[idx]
+        _append_gap(opcodes, ai, mi, bj, mj)
+        eq_start_a, eq_start_b = mi, mj
+        while idx < total and matches[idx][0] == mi and matches[idx][1] == mj:
+            mi += 1
+            mj += 1
+            idx += 1
+        opcodes.append(("equal", eq_start_a, mi, eq_start_b, mj))
+        ai, bj = mi, mj
+    _append_gap(opcodes, ai, m, bj, n)
+    return opcodes
+
+
+def _align_middle(mid_left: Sequence[str], mid_right: Sequence[str]) -> Sequence[tuple[str, int, int, int, int]]:
+    if not mid_left:
+        return [("insert", 0, 0, 0, len(mid_right))]
+    if not mid_right:
+        return [("delete", 0, len(mid_left), 0, 0)]
+    # Canonical orientation guarantees swapping (left, right) produces exact inverted opcodes.
+    swapped = tuple(mid_left) > tuple(mid_right)
+    a, b = (mid_right, mid_left) if swapped else (mid_left, mid_right)
+    mid_ops: Sequence[tuple[str, int, int, int, int]]
+    if len(a) * len(b) <= MAX_LCS_CELLS:
+        mid_ops = _matches_to_opcodes(_lcs_matches(a, b), len(a), len(b))
+    elif max(len(a), len(b)) <= MAX_MATCHER_ITEMS:
+        mid_ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    else:
+        mid_ops = [("replace", 0, len(a), 0, len(b))]
+    return _invert_opcodes(mid_ops) if swapped else mid_ops
+
+
+def _align_sequences(left: Sequence[str], right: Sequence[str]) -> list[tuple[str, int, int, int, int]]:
+    """Compute bounded, strictly symmetric alignment opcodes without autojunk bias."""
+    m, n = len(left), len(right)
+    limit = min(m, n)
+    prefix = 0
+    while prefix < limit and left[prefix] == right[prefix]:
+        prefix += 1
+    suffix = 0
+    rem_limit = limit - prefix
+    while suffix < rem_limit and left[m - 1 - suffix] == right[n - 1 - suffix]:
+        suffix += 1
+
+    mid_left = left[prefix : m - suffix]
+    mid_right = right[prefix : n - suffix]
+    opcodes: list[tuple[str, int, int, int, int]] = []
+    if prefix:
+        opcodes.append(("equal", 0, prefix, 0, prefix))
+    if mid_left or mid_right:
+        opcodes.extend(
+            (tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix)
+            for tag, i1, i2, j1, j2 in _align_middle(mid_left, mid_right)
+        )
+    if suffix:
+        opcodes.append(("equal", m - suffix, m, n - suffix, n))
+    return opcodes
+
+
 def _inline_diff(left_line: str, right_line: str) -> tuple[tuple[DiffSegment, ...], tuple[DiffSegment, ...]]:
     left_tokens = _TOKEN_RE.findall(left_line)
     right_tokens = _TOKEN_RE.findall(right_line)
-    matcher = difflib.SequenceMatcher(None, left_tokens, right_tokens, autojunk=False)
     left_parts: list[DiffSegment] = []
     right_parts: list[DiffSegment] = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    for tag, i1, i2, j1, j2 in _align_sequences(left_tokens, right_tokens):
         if tag == "equal":
             same_text = "".join(left_tokens[i1:i2])
             left_parts.append(DiffSegment("same", same_text))
@@ -359,11 +466,10 @@ def diff_memory_texts(left_text: str, right_text: str) -> TextComparison:
     right_lines = _split_lines_with_endings(right_text)
     left_contents = [content for content, _ in left_lines]
     right_contents = [content for content, _ in right_lines]
-    matcher = difflib.SequenceMatcher(None, left_contents, right_contents, autojunk=False)
     rows: list[DiffRow] = []
     changed_lines = added_lines = removed_lines = 0
 
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+    for tag, i1, i2, j1, j2 in _align_sequences(left_contents, right_contents):
         if tag == "equal":
             for offset in range(i2 - i1):
                 left_line = left_lines[i1 + offset]

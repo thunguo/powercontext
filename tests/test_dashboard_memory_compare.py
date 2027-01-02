@@ -32,8 +32,10 @@ from fastapi.testclient import TestClient
 
 from powercontext.builtin.runtime.atomic_memory import ScopedAtomicMemory
 from powercontext.server.dashboard.memory_compare import (
+    MAX_MATCHER_ITEMS,
     MAX_SIMILAR_QUERY_LENGTH,
     DiffSegment,
+    TextComparison,
     diff_memory_texts,
     prepare_similar_query,
     select_similar_hits,
@@ -940,6 +942,106 @@ def test_diff_and_panel_visibly_represent_line_ending_changes(dashboard: TestCli
     assert '<ins class="memory-compare-ins memory-compare-eol" data-line-ending="LF">LF</ins>' in response.text
 
 
+def _normalize_comparison(diff: TextComparison) -> tuple[Any, ...]:
+    return (
+        diff.identical,
+        diff.changed_lines,
+        diff.removed_lines,
+        diff.added_lines,
+        tuple(
+            (
+                row.changed,
+                (
+                    row.left.line_number,
+                    row.left.marker,
+                    row.left.kind,
+                    tuple((seg.kind, seg.text, seg.is_line_ending) for seg in row.left.segments),
+                ),
+                (
+                    row.right.line_number,
+                    row.right.marker,
+                    row.right.kind,
+                    tuple((seg.kind, seg.text, seg.is_line_ending) for seg in row.right.segments),
+                ),
+            )
+            for row in diff.rows
+        ),
+    )
+
+
+def _invert_comparison(diff: TextComparison) -> tuple[Any, ...]:
+    marker_swap = {"=": "=", "-": "+", "+": "-", "": ""}
+    kind_swap = {"same": "same", "remove": "add", "add": "remove", "empty": "empty"}
+    seg_swap = {"same": "same", "remove": "add", "add": "remove"}
+    return (
+        diff.identical,
+        diff.changed_lines,
+        diff.added_lines,
+        diff.removed_lines,
+        tuple(
+            (
+                row.changed,
+                (
+                    row.right.line_number,
+                    marker_swap[row.right.marker],
+                    kind_swap[row.right.kind],
+                    tuple((seg_swap[seg.kind], seg.text, seg.is_line_ending) for seg in row.right.segments),
+                ),
+                (
+                    row.left.line_number,
+                    marker_swap[row.left.marker],
+                    kind_swap[row.left.kind],
+                    tuple((seg_swap[seg.kind], seg.text, seg.is_line_ending) for seg in row.left.segments),
+                ),
+            )
+            for row in diff.rows
+        ),
+    )
+
+
+def test_diff_memory_texts_is_symmetric_and_bounded_across_repeated_passages_and_line_endings() -> None:
+    # Include >250 tokens of repeated passages (which would trigger difflib's autojunk heuristic
+    # if autojunk=True were left enabled) plus ambiguous swaps, CJK, and mixed CRLF/LF/CR endings.
+    repeated_block = "Standard checklist item verify backup checksums before deployment. " * 25
+    repeated_left = f"{repeated_block}Requires Python 3.11.\n{repeated_block}"
+    repeated_right = f"{repeated_block}Requires Python 3.12.\n{repeated_block}"
+
+    # Medium-large input exercising the canonical fallback beyond MAX_LCS_CELLS.
+    medium_left = " ".join(f"tok{i % 45}" for i in range(260))
+    medium_right = " ".join(f"tok{(i + 7) % 45}" for i in range(260))
+
+    # Oversized input exercising the hard MAX_MATCHER_ITEMS cap without hanging.
+    huge_left = " ".join(f"a{i}" for i in range(MAX_MATCHER_ITEMS + 20))
+    huge_right = " ".join(f"b{i}" for i in range(MAX_MATCHER_ITEMS + 20))
+
+    pairs = [
+        ("alpha\r\nbeta\r\nalpha\r\ngamma", "alpha\nbeta\ngamma\nalpha"),
+        ("the quick brown fox jumps over the lazy dog", "the lazy dog jumps over the quick brown fox"),
+        ("foo bar foo baz foo", "foo baz foo bar foo"),
+        ("alpha\n", "alpha"),
+        ("", "\n"),
+        ("Line one\r\nLine two\rLine three", "Line one\nLine two\nLine three\n"),
+        ("服务运行环境：Python 3.11。\n保留行。", "服务运行环境：Python 3.12！\n保留行。"),  # noqa: RUF001
+        (repeated_left, repeated_right),
+        (medium_left, medium_right),
+        (huge_left, huge_right),
+    ]
+    for left, right in pairs:
+        forward = diff_memory_texts(left, right)
+        backward = diff_memory_texts(right, left)
+        assert _invert_comparison(forward) == _normalize_comparison(backward), (
+            f"Diff asymmetry for {left[:40]!r} vs {right[:40]!r}"
+        )
+
+    # Repeated passages stay completely unmarked while only the version change is highlighted.
+    repeated_diff = diff_memory_texts(repeated_left, repeated_right)
+    assert repeated_diff.identical is False
+    assert repeated_diff.changed_lines == 1
+    assert repeated_diff.rows[1].changed is False
+    assert [seg.text for seg in repeated_diff.rows[0].left.segments if seg.kind == "remove"] == ["3.11"]
+    assert [seg.text for seg in repeated_diff.rows[0].right.segments if seg.kind == "add"] == ["3.12"]
+
+
 def test_memory_compare_script_clears_all_layouts_on_access_loss_and_clears_feedback_on_close() -> None:
     node = shutil.which("node")
     if node is None:
@@ -1331,6 +1433,109 @@ const compareAccessLostHtml = scope =>
   await flush();
   assert.equal(wide.feedback.textContent, '');
   assert.equal(wide.feedback.hidden, true);
+
+  // Scenario 5: Stale-token 403 (delayed superseded search or compare) MUST NOT clear
+  // an open authorized comparison or suggestions.
+  const staleSearch = deferred();
+  fetchQueue.push(() => staleSearch.promise);
+  wide.searchBtn.click();
+
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml('scope-1') }));
+  wide.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+
+  const staleCompare = deferred();
+  fetchQueue.push(() => staleCompare.promise);
+  const refreshedButtons = wide.results.querySelectorAll('[data-compare-trigger]');
+  refreshedButtons[0].click();
+
+  fetchQueue.push(async () => ({ status: 200, text: async () => compareHtml('scope-1') }));
+  refreshedButtons[1].click();
+  await flush();
+  assert.equal(wide.panel.children.length, 1);
+
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml('scope-1') }));
+  narrow.searchBtn.click();
+  await flush();
+  assert.equal(narrow.results.children.length, 1);
+
+  staleSearch.resolve({
+    status: 403,
+    text: async () =>
+      '<div data-similar-fragment data-scope="scope-1" data-artifact="art_1" data-revision="1" data-similar-access-lost="1"></div>',
+  });
+  staleCompare.resolve({
+    status: 403,
+    text: async () => compareAccessLostHtml('scope-1'),
+  });
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+  assert.equal(wide.panel.children.length, 1);
+  assert.equal(wide.feedback.hidden, true);
+  assert.equal(narrow.results.children.length, 1);
+
+  // Scenario 6: Unrelated-scope HTTP 403 and foreign-fragment HTTP 403 MUST NOT clear
+  // an open authorized comparison on scope-1.
+  fetchQueue.push(async () => ({
+    status: 403,
+    text: async () =>
+      '<div data-similar-fragment data-scope="scope-2" data-artifact="art_1" data-revision="1" data-similar-access-lost="1"></div>',
+  }));
+  otherScope.searchBtn.click();
+  await flush();
+  assert.equal(otherScope.results.children.length, 0);
+  assert.equal(otherScope.feedback.textContent, 'Access lost');
+  assert.equal(wide.results.children.length, 1);
+  assert.equal(wide.panel.children.length, 1);
+  assert.equal(narrow.results.children.length, 1);
+
+  // Foreign-fragment 403 returned to wide search renders retry in results only,
+  // preserving the open authorized comparison and narrow layout.
+  fetchQueue.push(async () => ({
+    status: 403,
+    text: async () =>
+      '<div data-similar-fragment data-scope="scope-2" data-artifact="art_other" data-revision="1" data-similar-access-lost="1"></div>',
+  }));
+  wide.searchBtn.click();
+  await flush();
+  assert.equal(wide.panel.children.length, 1);
+  assert.equal(narrow.results.children.length, 1);
+  assert.equal(wide.feedback.textContent, '');
+
+  // Scenario 7: Current-token HTTP 403 on narrow clears BOTH narrow and wide for scope-1
+  // while leaving otherScope intact, whereas 401 clears ALL scopes and layouts.
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml('scope-2') }));
+  otherScope.searchBtn.click();
+  await flush();
+  assert.equal(otherScope.results.children.length, 1);
+
+  fetchQueue.push(async () => ({
+    status: 403,
+    text: async () =>
+      '<div data-similar-fragment data-scope="scope-1" data-artifact="art_1" data-revision="1" data-similar-access-lost="1"></div>',
+  }));
+  narrow.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 0);
+  assert.equal(wide.panel.children.length, 0);
+  assert.equal(wide.feedback.textContent, 'Access lost');
+  assert.equal(narrow.results.children.length, 0);
+  assert.equal(narrow.panel.children.length, 0);
+  assert.equal(narrow.feedback.textContent, 'Access lost');
+  assert.equal(otherScope.results.children.length, 1);
+
+  fetchQueue.push(async () => ({ status: 200, text: async () => similarHtml('scope-1') }));
+  wide.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 1);
+
+  fetchQueue.push(async () => ({ status: 401, text: async () => 'unauthorized' }));
+  narrow.searchBtn.click();
+  await flush();
+  assert.equal(wide.results.children.length, 0);
+  assert.equal(narrow.results.children.length, 0);
+  assert.equal(otherScope.results.children.length, 0);
 
   console.log(JSON.stringify({ ok: true }));
 })().catch(error => {

@@ -98,8 +98,8 @@ limitations under the License.
       if (!root.isConnected || state.suspended || state.searchToken !== token || state.searchController !== controller) {
         return;
       }
-      if (response.status === 401 || response.status === 403) {
-        clearAccessLost(root, response.status === 401);
+      if (response.status === 401) {
+        clearAccessLost(root, true);
         return;
       }
       const html = await response.text();
@@ -109,15 +109,21 @@ limitations under the License.
       const template = document.createElement('template');
       template.innerHTML = html;
       const fragment = template.content.querySelector('[data-similar-fragment]');
+      if (!fragment) {
+        if (response.status === 403) {
+          clearAccessLost(root, false);
+          return;
+        }
+        throw new Error('foreign_fragment');
+      }
       if (
-        !fragment ||
         fragment.dataset.scope !== root.dataset.scope ||
         fragment.dataset.artifact !== root.dataset.artifact ||
         fragment.dataset.revision !== root.dataset.revision
       ) {
         throw new Error('foreign_fragment');
       }
-      if (fragment.dataset.similarAccessLost === '1') {
+      if (response.status === 403 || fragment.dataset.similarAccessLost === '1') {
         clearAccessLost(root, false);
         return;
       }
@@ -160,8 +166,8 @@ limitations under the License.
       if (!root.isConnected || state.suspended || state.compareToken !== token || state.compareController !== controller) {
         return;
       }
-      if (response.status === 401 || response.status === 403) {
-        clearAccessLost(root, response.status === 401);
+      if (response.status === 401) {
+        clearAccessLost(root, true);
         return;
       }
       const html = await response.text();
@@ -171,15 +177,26 @@ limitations under the License.
       const template = document.createElement('template');
       template.innerHTML = html;
       const fragment = template.content.querySelector('[data-compare-fragment]');
+      if (!fragment) {
+        if (response.status === 403) {
+          clearAccessLost(root, false);
+          return;
+        }
+        throw new Error('foreign_fragment');
+      }
+      const requested = new URL(url, location.href).searchParams;
+      const expectedRightArtifact = requested.get('right_artifact');
+      const expectedRightRevision = requested.get('right_revision');
       if (
-        !fragment ||
         fragment.dataset.scope !== root.dataset.scope ||
         fragment.dataset.leftArtifact !== root.dataset.artifact ||
-        fragment.dataset.leftRevision !== root.dataset.revision
+        fragment.dataset.leftRevision !== root.dataset.revision ||
+        (expectedRightArtifact && fragment.dataset.rightArtifact !== expectedRightArtifact) ||
+        (expectedRightRevision && fragment.dataset.rightRevision !== expectedRightRevision)
       ) {
         throw new Error('foreign_fragment');
       }
-      if (fragment.dataset.compareAccessLost === '1') {
+      if (response.status === 403 || fragment.dataset.compareAccessLost === '1') {
         clearAccessLost(root, false);
         return;
       }
